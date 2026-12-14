@@ -2676,6 +2676,7 @@ typedef struct WMADecodeContext
 
     int frame_count;
 #endif
+    int out32;      /* wma_decode_superframe output: 0 int16, 1 int32 at 24 bit (rounded), 2 int32 at 32 bit */
 } WMADecodeContext;
 
 /*** Prototypes ***/
@@ -4420,6 +4421,7 @@ static int wma_decode_frame(WMADecodeContext *s, int16_t *samples)
 {
     int ret, i, n, a, ch, incr;
     int16_t *ptr;
+    int32_t *ptr32;
     fixed32 *iptr;
 
     /* read each block */
@@ -4444,8 +4446,29 @@ static int wma_decode_frame(WMADecodeContext *s, int16_t *samples)
     for(ch = 0; ch < s->nb_channels; ++ch)
     {
         ptr = samples + ch;
+        ptr32 = (int32_t *)samples + ch;
         iptr = s->frame_out[ch];
 
+        if (s->out32 == 2)
+        {
+            /* 32 bit: the fixed point value itself (16 fractional bits) is the full-scale int32 sample */
+            for (i=0;i<n;++i)
+            {
+                *ptr32 = *iptr++;
+                ptr32 += incr;
+            }
+        }
+        else if (s->out32)
+        {
+            /* keep 8 of the 16 fractional bits: 24 bit output, rounded rather than truncated */
+            for (i=0;i<n;++i)
+            {
+                int64_t v = ((int64_t)(*iptr++) + (1 << (PRECISION - 9))) >> (PRECISION - 8);
+                *ptr32 = v > 8388607 ? 8388607 : v < -8388608 ? -8388608 : (int32_t)v;
+                ptr32 += incr;
+            }
+        }
+        else
         for (i=0;i<n;++i)
         {
             a = fixtoi32(*iptr++);
@@ -4891,7 +4914,7 @@ static int wma_decode_superframe(CodecContext *avctx,
             {
                 goto fail;
             }
-            samples += s->nb_channels * s->frame_len;
+            samples += s->nb_channels * s->frame_len * (s->out32 ? 2 : 1);
         }
 
         /* read each frame starting from bit_offset */
@@ -4908,7 +4931,7 @@ static int wma_decode_superframe(CodecContext *avctx,
             {
                 goto fail;
             }
-            samples += s->nb_channels * s->frame_len;
+            samples += s->nb_channels * s->frame_len * (s->out32 ? 2 : 1);
         }
 
         /* we copy the end of the frame in the last frame buffer */
@@ -4930,7 +4953,7 @@ static int wma_decode_superframe(CodecContext *avctx,
         {
             goto fail;
         }
-        samples += s->nb_channels * s->frame_len;
+        samples += s->nb_channels * s->frame_len * (s->out32 ? 2 : 1);
     }
     *data_size = (int8_t *)samples - (int8_t *)data;
     return s->block_align;

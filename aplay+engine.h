@@ -67,6 +67,9 @@ static inline void AUDIO_release(AUDIO *thiz)
 #define USE_TEST_MODE  512
 #define USE_DSD_ENCODE 1024
 #define USE_SUPER_RES  2048
+#define USE_NO_LIMIT   16384  /* -L: no look-ahead gain limiter on AAC (m4a / mp4) and MP3 */
+#define USE_NO_BWE     8192   /* -B: no pseudo high band above the cutoff of a band limited lossy source (default: added when the cutoff is below 16 kHz) */
+#define USE_NO_PSEUDO  4096   /* -P: mono sources are not turned into pseudo stereo (same signal on both channels) */
 
 // ---- Audio render constants ----
 /*
@@ -95,7 +98,8 @@ static inline void AUDIO_release(AUDIO *thiz)
 #define KEY_RIGHT 1004
 
 // ---- Format-filter cycle (used in key(); statics so each TU has its own copy) ----
-static const char *fmt_cycle[] = { NULL, "flac", "mp3", "m4a", "ogg", "wav", "wma", "dsf", "dff" };
+static const char *fmt_cycle[] = { NULL, "flac", "mp3", "m4a", "ogg", "wav", "wma", "dsf", "dff",
+	"opus", "alac", "wv", "tta", "ac3", "dts", "caf", "spx", "qoa", "ape", "cue" };
 static const int   fmt_cycle_n = sizeof(fmt_cycle) / sizeof(fmt_cycle[0]);
 static int         fmt_filter_idx = 0;
 
@@ -177,31 +181,95 @@ int  aplay_handle_device_keys(AUDIO *a, tui_state_t *ts, int c);
 #if defined(APLAY_ENGINE_IMPLEMENTATION) && !defined(APLAY_ENGINE_H_IMPL)
 #define APLAY_ENGINE_H_IMPL
 
-// ---- Codec single-header implementations ----
-#ifdef USE_FOXEN_FLAC
-#  define FLAC_IMPLEMENTATION
-#  include "flac.h"
+// ---- Decoder selection (compile time) ----
+//   make                                 cats-codec (default): FLAC/MP3/Vorbis/AAC/WMA
+//   make CODEC=legacy                    dr_flac/dr_mp3/stb_vorbis/uaac/uwma in codec/
+//   make CATS='FLAC MP3'                 only the listed formats from cats-codec
+//                                        (FLAC MP3 VORBIS AAC WMA)
+// WAV (dr_wav) and DSD (dsd.h) always use codec/.  With USE_CATS_WMA, files the
+// cats WMA decoder rejects (variable block length, bit reservoir...) fall back to uwma.
+#ifdef USE_CATS_CODEC
+#  ifndef USE_CATS_FLAC
+#    define USE_CATS_FLAC
+#  endif
+#  ifndef USE_CATS_MP3
+#    define USE_CATS_MP3
+#  endif
+#  ifndef USE_CATS_VORBIS
+#    define USE_CATS_VORBIS
+#  endif
+#  ifndef USE_CATS_AAC
+#    define USE_CATS_AAC
+#  endif
+#  ifndef USE_CATS_WMA
+#    define USE_CATS_WMA
+#  endif
+#  ifndef USE_CATS_EXTRA
+#    define USE_CATS_EXTRA
+#  endif
+#endif
+#pragma push_macro("FRAMES")
+#undef FRAMES
+#if defined(USE_CATS_FLAC) || defined(USE_CATS_MP3) || defined(USE_CATS_VORBIS) || defined(USE_CATS_AAC) || defined(USE_CATS_WMA)
+/* cats-codec first: stb_vorbis.h leaks single-letter macros */
+/* Sample width of the cats-codec decoders (24 or 32, see aplay+cats.h): the float decoders return full-scale int32 at 32 */
+#  ifndef APLAY_PCM_BITS
+#  define APLAY_PCM_BITS 32
+#  endif
+#  define CATS_MP3_PCM_BITS APLAY_PCM_BITS
+#  define CATS_VORBIS_PCM_BITS APLAY_PCM_BITS
+#  include "cats-codec/cats_flac.h"
+#  include "cats-codec/cats_mpeg_audio.h"
+#  include "cats-codec/cats_vorbis.h"
+#  include "cats-codec/cats_aac.h"
+#  include "cats-codec/cats_wma.h"
+#endif
+#ifdef USE_CATS_EXTRA
+/* more formats: Opus, ALAC, WavPack, TTA, AC-3/E-AC-3, DTS, CAF, Speex, QOA, GSM */
+#  include "cats-codec/cats_opus.h"
+#  include "cats-codec/cats_alac.h"
+#  include "cats-codec/cats_wavpack.h"
+#  include "cats-codec/cats_tta.h"
+#  include "cats-codec/cats_ac3.h"
+#  include "cats-codec/cats_dts.h"
+#  include "cats-codec/cats_caf.h"
+#  include "cats-codec/cats_speex.h"
+#  include "cats-codec/cats_qoa.h"
+#  include "cats-codec/cats_gsm.h"
 #else
-#  define DR_FLAC_IMPLEMENTATION
-#  include "dr_flac.h"
+#  define aplay_extra_play(p, e, f) 0
+#endif
+#pragma pop_macro("FRAMES")
+#ifndef USE_CATS_FLAC
+#  ifdef USE_FOXEN_FLAC
+#    define FLAC_IMPLEMENTATION
+#    include "codec/flac.h"
+#  else
+#    define DR_FLAC_IMPLEMENTATION
+#    include "codec/dr_flac.h"
+#  endif
 #endif
 #define DR_WAV_IMPLEMENTATION
-#include "dr_wav.h"
-#define DR_MP3_IMPLEMENTATION
-#ifdef DR_MP3_IMPLEMENTATION
-#  include "dr_mp3.h"
-#else
-#  include "minimp3.h"
+#include "codec/dr_wav.h"
+#ifndef USE_CATS_MP3
+#  define DR_MP3_IMPLEMENTATION
+#  ifdef DR_MP3_IMPLEMENTATION
+#    include "codec/dr_mp3.h"
+#  else
+#    include "codec/minimp3.h"
+#  endif
 #endif
 #define HELIX_FEATURE_AUDIO_CODEC_AAC_SBR
 //#define AAC_ENABLE_SBR
-#include "uaac.h"
-#include "uwma.h"
-#include "stb_vorbis.h"
+#include "codec/uaac.h"   /* also with cats-codec: HE-AAC (SBR) files fall back to it */
+#include "codec/uwma.h"
+#ifndef USE_CATS_VORBIS
+#  include "codec/stb_vorbis.h"
+#endif
 #define DSD_DECODER_IMPLEMENTATION
-#include "dsd.h"
+#include "codec/dsd.h"
 #define DSD_ENCODER_IMPLEMENTATION
-#include "dsd_encoder.h"
+#include "codec/dsd_encoder.h"
 
 #define PARG_IMPLEMENTATION
 #include "parg.h"
@@ -1932,6 +2000,7 @@ void play_wav(char *name, int format, int flag)
 	free_crosstalk_cancellation(&xtc);
 }
 
+#ifndef USE_CATS_FLAC
 #ifdef USE_FOXEN_FLAC
 
 #define FX_IN_BUF_SIZE  8192
@@ -2488,6 +2557,7 @@ void play_flac(char *name, int format, int flag)
 }
 
 #endif /* USE_FOXEN_FLAC */
+#endif /* !USE_CATS_FLAC */
 
 void play_dsf(char *name, int format, int flag)
 {
@@ -2641,6 +2711,7 @@ void play_dsf(char *name, int format, int flag)
 	fclose(f);
 }
 
+#ifndef USE_CATS_MP3
 #ifdef DR_MP3_IMPLEMENTATION
 int play_mp3(char *name, int format, int flag)
 {
@@ -2862,7 +2933,9 @@ int play_mp3(char *name, int format, int flag)
 	return 0;
 }
 #endif
+#endif /* !USE_CATS_MP3 */
 
+#ifndef USE_CATS_VORBIS
 #define OGG_DECODE_FRAMES 4096
 
 void play_ogg(char *name, int flag)
@@ -3004,10 +3077,14 @@ void play_ogg(char *name, int flag)
 	free_crosstalk_cancellation(&xtc);
 	free(outputs);
 }
+#endif /* !USE_CATS_VORBIS */
 
 #define MAX_WMA_FRAME_LEN 4096
 #define MAX_WMA_SUBFRAMES 16
 #define MAX_PCM_BUFFER_SIZE (MAX_WMA_SUBFRAMES * MAX_WMA_FRAME_LEN * 8 * sizeof(short))
+#ifdef USE_CATS_WMA
+#define play_wma play_wma_uwma
+#endif
 int play_wma(char *name, int flag)
 {
 	void *file_data = NULL;
@@ -3178,7 +3255,14 @@ int play_wma(char *name, int flag)
 	free_crosstalk_cancellation(&xtc);
 	return 0;
 }
+#ifdef USE_CATS_WMA
+#undef play_wma
+int play_wma_uwma(char *name, int flag);
+#endif
 
+#ifdef USE_CATS_AAC
+#  define play_aac play_aac_uaac
+#endif
 int play_aac(char *name, int flag)
 {
     unsigned char *file_data;
@@ -3333,8 +3417,14 @@ int play_aac(char *name, int flag)
     free_crosstalk_cancellation(&xtc);
     return 0;
 }
+#ifdef USE_CATS_AAC
+#  undef play_aac
+#endif
 
 /* Optional GUI hooks for live playlist edits (aplay+ui.c). */
+/* Decoders from cats-codec (USE_CATS_CODEC / USE_CATS_{FLAC,MP3,VORBIS,AAC}). */
+#include "aplay+cats.h"
+
 #ifndef APLAY_PLAYLIST_RELOAD_HOOK
 #define APLAY_PLAYLIST_RELOAD_HOOK() 0
 #endif
@@ -3415,6 +3505,9 @@ reload_check:
 			int cur_flag = flag ^ g_flag_diff;
 			int cur_format = cur_flag & USE_FLOAT32 ? SND_PCM_FORMAT_FLOAT_LE : 0;
 			cmd = 0;
+#ifdef USE_CATS_EXTRA
+			aplay_cue_enabled = !type && !fmt_filter;
+#endif
 
 			if (strstr(e, "flac")) {
 				play_flac(path, cur_format, cur_flag);
@@ -3432,7 +3525,7 @@ reload_check:
 				play_wma(path, cur_flag);
 			} else if (strstr(e, "dsf") || strstr(e, "dff")) {
 				play_dsf(path, cur_format, cur_flag);
-			} else {
+			} else if (!aplay_extra_play(path, e, cur_flag)) {
 				continue;
 			}
 

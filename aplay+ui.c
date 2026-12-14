@@ -772,7 +772,7 @@ void usage(FILE *fp, int argc, char **argv)
 	        "-r                 Recursively search directories\n"
 	        "-x                 Enable random playback\n"
 	        "-s <regexp>        Search files with a regex\n"
-	        "-t <ext type>      Specify file type (e.g., flac, mp3, wma, dsf, dff...)\n"
+	        "-t <ext type>      Specify file type (e.g., flac, mp3, wma, ape, opus, tta, cue, dsf, dff...)\n"
 	        "-p                 Optimize for Linux platforms\n"
 	        "-l                 Loop the directory playlist\n"
 	        "-v                 Verbose mode\n"
@@ -803,8 +803,17 @@ void usage(FILE *fp, int argc, char **argv)
 #define utf8_decode luna_utf8_decode
 #define LUNA_UI_GLFW
 #define LUNA_UI_IMPLEMENTATION
-#include "luna-ui.h"
+#include "luna-ui/luna-ui.h"
 #include <GLFW/glfw3.h>
+/* App-side state that the old root luna-ui.h used to define (luna-ui/ keeps its window in its own host) */
+static void *g_luna_glfw_window;
+static GLFWcursor *g_hand_cursor, *g_cursor_ibeam, *g_cursor_crosshair, *g_cursor_hresize, *g_cursor_vresize;
+#if defined(__linux__) && defined(APLAY_LUNA_WM)
+#define GLFW_EXPOSE_NATIVE_WAYLAND
+#include <GLFW/glfw3native.h>
+#define LUNA_WM_CLIENT_IMPLEMENTATION
+#include "luna-wm-client.h"
+#endif
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2014,6 +2023,10 @@ typedef struct {
 	LunaContext *context;
 	int kind, width, height;
 	float origin_x, origin_y;
+	/* Cached content-area position.  Wayland cannot get/set this via GLFW;
+	 * keep a local copy so stacking / drag math still works without spamming
+	 * GLFW_FEATURE_UNAVAILABLE. */
+	int pos_x, pos_y;
 	int visible, dirty, dragging, resizing, playlist_thumb_dragging;
 	int equalizer_drag_control; /* -1, preamp=0, bands=1..10 */
 	double drag_x, drag_y;
@@ -2021,6 +2034,56 @@ typedef struct {
 	int resize_width, resize_height;
 } AuiSurface;
 static AuiSurface g_surfaces[AUI_SURFACE_COUNT];
+static int g_wayland = 0;
+
+static int aui_is_wayland(void)
+{
+#if defined(GLFW_PLATFORM_WAYLAND) && defined(GLFW_VERSION_MAJOR) && \
+    (GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4))
+	if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) return 1;
+#endif
+	{
+		const char *session = getenv("XDG_SESSION_TYPE");
+		const char *wd = getenv("WAYLAND_DISPLAY");
+		if (session && !strcmp(session, "wayland")) return 1;
+		if (wd && wd[0] && !getenv("DISPLAY")) return 1;
+	}
+	return 0;
+}
+
+static void aui_get_window_pos(AuiSurface *surface, int *x, int *y)
+{
+	if (!surface) {
+		if (x) *x = 0;
+		if (y) *y = 0;
+		return;
+	}
+	if (g_wayland || !surface->window) {
+		/* Wayland / Luna: keep the local cache.  Luna set_position updates it
+		 * on write; interactive drag updates it from cursor deltas. */
+		if (x) *x = surface->pos_x;
+		if (y) *y = surface->pos_y;
+		return;
+	}
+	glfwGetWindowPos(surface->window, &surface->pos_x, &surface->pos_y);
+	if (x) *x = surface->pos_x;
+	if (y) *y = surface->pos_y;
+}
+
+static void aui_set_window_pos(AuiSurface *surface, int x, int y)
+{
+	if (!surface) return;
+	surface->pos_x = x;
+	surface->pos_y = y;
+	if (!surface->window) return;
+#if defined(__linux__) && defined(APLAY_LUNA_WM)
+	/* Luna session: private protocol restores SetWindowPos semantics. */
+	if (luna_wm_client_set_pos(surface->window, x, y)) return;
+#endif
+	/* Generic Wayland: no absolute placement API. */
+	if (g_wayland) return;
+	glfwSetWindowPos(surface->window, x, y);
+}
 static void aui_mark_surface_dirty(int kind)
 {
 	if (kind >= 0 && kind < AUI_SURFACE_COUNT)
@@ -2453,13 +2516,13 @@ static void aui_position_flyout(int kind, int anchor_kind, int y_offset)
 {
 	if (!g_surfaces[kind].window || !g_surfaces[anchor_kind].window) return;
 	int ax = 0, ay = 0, aw = 0, ah = 0;
-	glfwGetWindowPos(g_surfaces[anchor_kind].window, &ax, &ay);
+	aui_get_window_pos(&g_surfaces[anchor_kind], &ax, &ay);
 	glfwGetWindowSize(g_surfaces[anchor_kind].window, &aw, &ah);
 	(void)ah;
 	int x = ax + aw - 4;
 	int y = ay + y_offset;
 	if (y < 0) y = 0;
-	glfwSetWindowPos(g_surfaces[kind].window, x, y);
+	aui_set_window_pos(&g_surfaces[kind], x, y);
 }
 
 static void aui_refresh_format_menu(void)
@@ -2967,7 +3030,11 @@ static void onAddFolder(LunaElement *e)
 			const char *ext = findExt(part[i].d_name);
 			if (!strstr(ext, "flac") && !strstr(ext, "mp3") && !strstr(ext, "m4a") &&
 			    !strstr(ext, "mp4") && !strstr(ext, "ogg") && !strstr(ext, "wav") &&
-			    !strstr(ext, "wma") && !strstr(ext, "dsf") && !strstr(ext, "dff"))
+			    !strstr(ext, "wma") && !strstr(ext, "dsf") && !strstr(ext, "dff") &&
+			    !strstr(ext, "opus") && !strstr(ext, "wv") && !strstr(ext, "tta") && !strstr(ext, "ac3") &&
+			    !strstr(ext, "dts") && !strstr(ext, "caf") && !strstr(ext, "spx") && !strstr(ext, "qoa") &&
+			    !strstr(ext, "aac") && !strstr(ext, "ec3") && !strstr(ext, "gsm") && !strstr(ext, "oga") &&
+			    !strstr(ext, "ape") && !strstr(ext, "cue"))
 				continue;
 			const char *base = strrchr(part[i].d_name, '/');
 			base = base ? base + 1 : part[i].d_name;
@@ -3011,8 +3078,8 @@ static void onAbout(LunaElement *e)
 	if (!g_surfaces[AUI_ABOUT].window) return;
 	int mx = 100, my = 100;
 	if (g_surfaces[AUI_MAIN].window)
-		glfwGetWindowPos(g_surfaces[AUI_MAIN].window, &mx, &my);
-	glfwSetWindowPos(g_surfaces[AUI_ABOUT].window, mx + 40, my + 40);
+		aui_get_window_pos(&g_surfaces[AUI_MAIN], &mx, &my);
+	aui_set_window_pos(&g_surfaces[AUI_ABOUT], mx + 40, my + 40);
 	aui_set_surface_visible(AUI_ABOUT, 1);
 	glfwFocusWindow(g_surfaces[AUI_ABOUT].window);
 }
@@ -3117,11 +3184,11 @@ static void aui_show_context_menu(AuiSurface *from, double lx, double ly)
 	aui_hide_format_skin_menus();
 	aui_refresh_context_menu_labels();
 	int wx = 0, wy = 0, ww = 0, wh = 0;
-	glfwGetWindowPos(from->window, &wx, &wy);
+	aui_get_window_pos(from, &wx, &wy);
 	glfwGetWindowSize(from->window, &ww, &wh);
 	double sx = wx + (ww > 0 ? lx * ww / from->width : lx);
 	double sy = wy + (wh > 0 ? ly * wh / from->height : ly);
-	glfwSetWindowPos(g_surfaces[AUI_MENU].window, (int)lround(sx), (int)lround(sy));
+	aui_set_window_pos(&g_surfaces[AUI_MENU], (int)lround(sx), (int)lround(sy));
 	aui_set_surface_visible(AUI_MENU, 1);
 	glfwFocusWindow(g_surfaces[AUI_MENU].window);
 }
@@ -3824,7 +3891,7 @@ static void aui_snap_window(AuiSurface *surface, int *x, int *y)
 		AuiSurface *other = &g_surfaces[i];
 		if (other == surface || !other->window || !other->visible) continue;
 		int ox, oy, ow, oh;
-		glfwGetWindowPos(other->window, &ox, &oy);
+		aui_get_window_pos(other, &ox, &oy);
 		glfwGetWindowSize(other->window, &ow, &oh);
 		if (aui_ranges_overlap(*y, *y + wh, oy, oy + oh)) {
 			*x = aui_snap_value(*x, ox + ow, threshold);
@@ -3863,9 +3930,9 @@ static int aui_windows_touch_vertically(int upper_kind, int lower_kind)
 	AuiSurface *lower = &g_surfaces[lower_kind];
 	if (!upper->window || !lower->window || !lower->visible) return 0;
 	int ux, uy, uw, uh, lx, ly;
-	glfwGetWindowPos(upper->window, &ux, &uy);
+	aui_get_window_pos(upper, &ux, &uy);
 	glfwGetWindowSize(upper->window, &uw, &uh);
-	glfwGetWindowPos(lower->window, &lx, &ly);
+	aui_get_window_pos(lower, &lx, &ly);
 	(void)uw;
 	return abs(lx - ux) <= 3 && abs(ly - (uy + uh)) <= 3;
 }
@@ -3882,19 +3949,19 @@ static void aui_move_attached_windows(AuiSurface *surface,
 		int pl_under_main = aui_windows_touch_vertically(AUI_MAIN, AUI_PLAYLIST);
 		if (eq_attached) {
 			int x, y;
-			glfwGetWindowPos(g_surfaces[AUI_EQUALIZER].window, &x, &y);
-			glfwSetWindowPos(g_surfaces[AUI_EQUALIZER].window, x + dx, y + dy);
+			aui_get_window_pos(&g_surfaces[AUI_EQUALIZER], &x, &y);
+			aui_set_window_pos(&g_surfaces[AUI_EQUALIZER], x + dx, y + dy);
 		}
 		if ((eq_attached && pl_under_eq) || (!eq_attached && pl_under_main)) {
 			int x, y;
-			glfwGetWindowPos(g_surfaces[AUI_PLAYLIST].window, &x, &y);
-			glfwSetWindowPos(g_surfaces[AUI_PLAYLIST].window, x + dx, y + dy);
+			aui_get_window_pos(&g_surfaces[AUI_PLAYLIST], &x, &y);
+			aui_set_window_pos(&g_surfaces[AUI_PLAYLIST], x + dx, y + dy);
 		}
 	} else if (surface->kind == AUI_EQUALIZER &&
 		   aui_windows_touch_vertically(AUI_EQUALIZER, AUI_PLAYLIST)) {
 		int x, y;
-		glfwGetWindowPos(g_surfaces[AUI_PLAYLIST].window, &x, &y);
-		glfwSetWindowPos(g_surfaces[AUI_PLAYLIST].window, x + dx, y + dy);
+		aui_get_window_pos(&g_surfaces[AUI_PLAYLIST], &x, &y);
+		aui_set_window_pos(&g_surfaces[AUI_PLAYLIST], x + dx, y + dy);
 	}
 }
 
@@ -3917,7 +3984,7 @@ static void aui_cursor_pos_cb(GLFWwindow *w, double x, double y)
 	}
 	if (surface->resizing) {
 		int wx, wy;
-		glfwGetWindowPos(w, &wx, &wy);
+		aui_get_window_pos(surface, &wx, &wy);
 		double screen_x = wx + x, screen_y = wy + y;
 		int dw = (int)lround(screen_x - surface->resize_screen_x);
 		int dh = (int)lround(screen_y - surface->resize_screen_y);
@@ -3933,12 +4000,12 @@ static void aui_cursor_pos_cb(GLFWwindow *w, double x, double y)
 	}
 	if (surface->dragging) {
 		int wx, wy;
-		glfwGetWindowPos(w, &wx, &wy);
+		aui_get_window_pos(surface, &wx, &wy);
 		int nx = (int)lround(wx + x - surface->drag_x);
 		int ny = (int)lround(wy + y - surface->drag_y);
 		aui_snap_window(surface, &nx, &ny);
 		aui_move_attached_windows(surface, wx, wy, nx, ny);
-		glfwSetWindowPos(w, nx, ny);
+		aui_set_window_pos(surface, nx, ny);
 		return;
 	}
 	int ww, wh;
@@ -4038,7 +4105,7 @@ static void aui_mouse_button_cb(GLFWwindow *w, int button, int action, int mods)
 		if (action == GLFW_PRESS && !aui_is_popup_surface(surface->kind) &&
 		    x >= ww - 10.0 && y >= wh - 10.0) {
 			int wx, wy;
-			glfwGetWindowPos(w, &wx, &wy);
+			aui_get_window_pos(surface, &wx, &wy);
 			surface->resizing = 1;
 			surface->resize_screen_x = wx + x;
 			surface->resize_screen_y = wy + y;
@@ -4217,7 +4284,18 @@ static void aui_winsize_cb(GLFWwindow *w, int width, int height)
 	AuiSurface *surface = glfwGetWindowUserPointer(w);
 	if (surface) aui_mark_surface_dirty(surface->kind);
 }
-static void aui_glfw_error_cb(int error, const char *description)   { fprintf(stderr, "aplay+ui: GLFW error %d: %s\n", error, description); }
+#ifndef GLFW_FEATURE_UNAVAILABLE
+#define GLFW_FEATURE_UNAVAILABLE 0x0001000C /* GLFW 3.4; older headers lack it */
+#endif
+static void aui_glfw_error_cb(int error, const char *description)
+{
+	/* Wayland never exposes global window positions.  Calling Get/SetWindowPos
+	 * is a hard platform limitation, not an aplay bug — keep stderr quiet. */
+	if (error == GLFW_FEATURE_UNAVAILABLE && description &&
+	    strstr(description, "window position"))
+		return;
+	fprintf(stderr, "aplay+ui: GLFW error %d: %s\n", error, description);
+}
 
 static void gui_run(void)
 {
@@ -4255,6 +4333,7 @@ static void gui_run(void)
 		fprintf(stderr, "aplay+ui: glfwInit() failed, running headless (GUI disabled)\n");
 		return;
 	}
+	g_wayland = aui_is_wayland();
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -4318,6 +4397,13 @@ static void gui_run(void)
 	g_luna_glfw_window = g_surfaces[AUI_MAIN].window;
 	glfwMakeContextCurrent(g_surfaces[AUI_MAIN].window);
 	glfwSwapInterval(1);
+#if defined(__linux__) && defined(APLAY_LUNA_WM)
+	if (g_wayland) {
+		luna_wm_client_init(g_surfaces[AUI_MAIN].window);
+		if (luna_wm_client_available())
+			fprintf(stderr, "aplay+ui: luna_wm_v1 placement enabled\n");
+	}
+#endif
 	for (int i = 0; i < AUI_SURFACE_COUNT; i++) {
 		GLFWwindow *w = g_surfaces[i].window;
 		glfwSetWindowUserPointer(w, &g_surfaces[i]);
@@ -4489,10 +4575,11 @@ static void gui_run(void)
 		glfwShowWindow(g_surfaces[i].window);
 	}
 	/* Initial classic stack only. Position after mapping because some window
-	 * managers do not commit pre-map coordinates. Later user moves are untouched. */
-	glfwSetWindowPos(g_surfaces[AUI_MAIN].window, 100, 100);
-	glfwSetWindowPos(g_surfaces[AUI_EQUALIZER].window, 100, 216);
-	glfwSetWindowPos(g_surfaces[AUI_PLAYLIST].window, 100, 332);
+	 * managers do not commit pre-map coordinates. Later user moves are untouched.
+	 * On Wayland this only updates the local cache; the compositor places windows. */
+	aui_set_window_pos(&g_surfaces[AUI_MAIN], 100, 100);
+	aui_set_window_pos(&g_surfaces[AUI_EQUALIZER], 100, 216);
+	aui_set_window_pos(&g_surfaces[AUI_PLAYLIST], 100, 332);
 
 	double last_time = glfwGetTime();
 	while (!__atomic_load_n(&g_gui_should_close, __ATOMIC_SEQ_CST)) {
@@ -4544,6 +4631,9 @@ static void gui_run(void)
 	g_resize_cursor = NULL;
 	g_hand_cursor = g_cursor_ibeam = g_cursor_crosshair = NULL;
 	g_cursor_hresize = g_cursor_vresize = NULL;
+#if defined(__linux__) && defined(APLAY_LUNA_WM)
+	luna_wm_client_shutdown();
+#endif
 	glfwTerminate();
 }
 

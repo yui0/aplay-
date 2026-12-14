@@ -1,6 +1,6 @@
 #!/bin/sh
 # Generate flac.h — a single-file header library wrapping foxen-flac.
-# Usage: ./make_flac_h.sh
+# Usage: cd codec && ./make_flac_h.sh
 # Output: flac.h
 
 set -e

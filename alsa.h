@@ -39,6 +39,7 @@ typedef struct {
 	int req_frames;
 	int flag;
 	int format;
+	int requested_format;
 } AUDIO;
 
 SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, int ch, int frames, int flag, int format)
@@ -51,7 +52,7 @@ SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, 
 	thiz->ch = ch;
 	thiz->req_frames = frames;
 	thiz->flag = flag;
-	thiz->format = format;
+	thiz->requested_format = thiz->format = format;
 #else
   thiz->ch = ch;
 #endif
@@ -95,14 +96,13 @@ SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, 
 		 * may wait and retry. Keep the log quiet for that case. */
 		if (rc != -EBUSY)
 			fprintf(stderr, "unable to open pcm device '%s' (%s)\n", dev, snd_strerror(rc));
-		return 1;
+		return format < 0 && rc != -EBUSY ? -1 : 1;
 	}
 
 	// Allocate a hardware parameters object.
 	snd_pcm_hw_params_t *params;
 	if (snd_pcm_hw_params_malloc(&params) < 0) {
 		fprintf(stderr, "cannot allocate hw params\n");
-		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
 		return 1;
@@ -122,38 +122,45 @@ SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, 
 		return 1;
 	}
 
-	// Signed 16-bit little-endian format
-	rc = snd_pcm_hw_params_set_format(thiz->handle, params, format ? format : SND_PCM_FORMAT_S16_LE);
-	if (rc < 0) {
-		fprintf(stderr, "cannot set sample format (%s)\n", snd_strerror(rc));
-		snd_pcm_hw_params_free(params);
-		snd_pcm_close(thiz->handle);
-		thiz->handle = NULL;
-		return 1;
-	}
-
-	// Channels
-	rc = snd_pcm_hw_params_set_channels(thiz->handle, params, ch);
-	if (rc < 0) {
-		fprintf(stderr, "cannot set channel count (%s)\n", snd_strerror(rc));
-		snd_pcm_hw_params_free(params);
-		snd_pcm_close(thiz->handle);
-		thiz->handle = NULL;
-		return 1;
-	}
-
-	// 44100 bits/second sampling rate (CD quality)
-	/* ALSA reads dir as well as writing it: 0 requests the nearest rate,
-	 * including an exact match. An uninitialized direction can exclude the
-	 * requested rate even when the device supports it. */
+	/* Negative requests specify the source precision. Constrain channels
+	 * and rate before probing formats so a near rate cannot alter pitch. */
 	int dir = 0;
-	rc = snd_pcm_hw_params_set_rate_near(thiz->handle, params, &freq, &dir);
+	rc = snd_pcm_hw_params_set_channels(thiz->handle, params, ch);
+	if (format < 0) {
+		int bits = -format;
+		const snd_pcm_format_t order[] = {
+			SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S24_3LE,
+			SND_PCM_FORMAT_S24_LE, SND_PCM_FORMAT_S32_LE
+		};
+		if (rc >= 0) rc = snd_pcm_hw_params_set_rate(thiz->handle, params, freq, 0);
+		if (rc >= 0) {
+			int best = -1, rank = 1000;
+			for (int i = 0; i < 4; ++i) {
+				int width = snd_pcm_format_width(order[i]);
+				int score = width >= bits ? width : 100 - width;
+				if (score < rank && !snd_pcm_hw_params_test_format(thiz->handle, params, order[i])) {
+					best = order[i];
+					rank = score;
+				}
+			}
+			rc = best < 0 ? -EINVAL : snd_pcm_hw_params_set_format(thiz->handle, params, best);
+			if (rc >= 0) {
+				thiz->format = best;
+				if (rank > 32) fprintf(stderr, "aplay+: %d-bit source reduced to %s with dither\n",
+					bits, snd_pcm_format_name(best));
+			}
+		}
+	} else {
+		if (rc >= 0) rc = snd_pcm_hw_params_set_format(thiz->handle, params,
+			format ? format : SND_PCM_FORMAT_S16_LE);
+		if (rc >= 0) rc = snd_pcm_hw_params_set_rate_near(thiz->handle, params, &freq, &dir);
+	}
 	if (rc < 0) {
-		fprintf(stderr, "cannot set sample rate (%s)\n", snd_strerror(rc));
+		fprintf(stderr, "PCM configuration failed (%u Hz, %d channels): %s\n", freq, ch, snd_strerror(rc));
 		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
-		return 1;
+		return format < 0 ? -1 : 1;
 	}
 	// Persist the rate ALSA actually selected (may differ from the request
 	// when the hardware cannot do the exact rate). Callers that need a
@@ -197,7 +204,7 @@ SLIBS_AUDIO_API int AUDIO_init(AUDIO *thiz, const char *dev, unsigned int freq, 
 		snd_pcm_hw_params_free(params);
 		snd_pcm_close(thiz->handle);
 		thiz->handle = NULL;
-		return 1;
+		return format < 0 ? -1 : 1;
 	}
 
 	// Use a buffer large enough to hold one period
@@ -260,7 +267,7 @@ SLIBS_AUDIO_API int AUDIO_play(AUDIO *thiz, char *data, int frames)
 	int done = 0;
 	while (done < frames) {
 		int rc = snd_pcm_writei(thiz->handle,
-			data + (size_t)done * (size_t)thiz->ch * 2u, frames - done);
+			data + snd_pcm_frames_to_bytes(thiz->handle, done), frames - done);
 		if (rc == -EPIPE || rc == -ESTRPIPE) {
 			/* Recovering only prepared the device and then returned the
 			 * original error.  The caller consequently advanced past PCM
@@ -340,7 +347,7 @@ int AUDIO_reopen(AUDIO *thiz)
 	}
 	char dev[sizeof(thiz->dev)];
 	snprintf(dev, sizeof(dev), "%s", thiz->dev);
-	return AUDIO_init(thiz, dev, thiz->freq, thiz->ch, thiz->req_frames, thiz->flag, thiz->format);
+	return AUDIO_init(thiz, dev, thiz->freq, thiz->ch, thiz->req_frames, thiz->flag, thiz->requested_format);
 }
 
 // Normalize a PCM device string ("hw:7,0", "plughw:Kazane,0", ...) into an

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <fcntl.h>
 
 #include <time.h>
@@ -168,7 +169,18 @@ LS_LIST *ls_dir(char *_dir, int flag, int *num)
 		return 0;
 	}
 
-	if (!ls_seek_dir(dir, ls, flag, 0)) return 0;
+	int found = ls_seek_dir(dir, ls, flag, 0);
+	if (!found) { free(ls); return 0; }
+	/* A WavPack correction file belongs to its .wv track. */
+	int kept = 0;
+	for (int i = 0; i < found; i++) {
+		const char *ext = strrchr(ls[i].d_name, '.');
+		if (ext && !strcasecmp(ext, ".wvc")) continue;
+		if (i != kept) ls[kept] = ls[i];
+		kept++;
+	}
+	if (!kept) { free(ls); return 0; }
+	n = kept;
 
 	if (flag & LS_RANDOM) {
 #ifdef RANDOM_H

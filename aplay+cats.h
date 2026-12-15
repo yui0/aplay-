@@ -18,6 +18,7 @@
 #include "cats-codec/cats_wmav.h"
 #include "cats-codec/cats_stereo.h"
 #include "cats-codec/cats_bwe.h"
+#include "cats-codec/cats_pcm.h"
 #ifdef USE_CATS_EXTRA
 #include "cats-codec/cats_ape.h"
 #endif
@@ -54,7 +55,6 @@ static uint8_t *aplay_cats_slurp(const char *name, size_t *len)
 #endif
 static struct {
 	unsigned srcbits;   /* significant bits of the decoder output */
-	int exact;          /* integer source of 16 bit or less: reaches a 16 bit device unchanged */
 	void *s;           /* cats_flac_stream* or cats_mp3_stream* */
 	int kind;          /* 1 flac, 2 mp3 */
 	uint8_t *data;     /* file image (owned) */
@@ -63,11 +63,12 @@ static struct {
 	size_t dcap;
 	size_t bufcap;
 	uint64_t pos;      /* next frame (AAC) */
+	uint64_t tta_bad_end; /* end of the last failed TTA packet */
 	uint64_t base;     /* first frame of the segment being played (CUE track) */
 } aplay_st;
 
 /* PCM WAV image (CUE): samples are read in place from the file image, no decoding */
-typedef struct { const uint8_t *pcm; uint64_t frames; unsigned ch, bps; } aplay_wavs;
+typedef struct { const uint8_t *pcm; uint64_t frames; unsigned ch, bps, valid; } aplay_wavs;
 
 static void aplay_stream_close(void)
 {
@@ -89,6 +90,7 @@ static void aplay_stream_close(void)
 #endif
 	if (aplay_st.kind == 6) free(aplay_st.s);
 #ifdef USE_CATS_EXTRA
+	if (aplay_st.kind == 8) cats_tta_stream_close((cats_tta_stream *)aplay_st.s);
 	if (aplay_st.kind == 7) cats_ape_stream_close((cats_ape_stream *)aplay_st.s);
 #endif
 	free(aplay_st.data);
@@ -125,8 +127,9 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 	}
 #endif
 #ifdef USE_CATS_AAC
-	if (!s && (!strcasecmp(ext, "m4a") || !strcasecmp(ext, "mp4") || !strcasecmp(ext, "m4b"))) {
-		cats_m4s_audio *m = cats_m4s_audio_open(d, len);   /* NULL for ALAC and other non-AAC tracks */
+	if (!s && (!strcasecmp(ext, "aac") || !strcasecmp(ext, "m4a") || !strcasecmp(ext, "mp4") || !strcasecmp(ext, "m4b"))) {
+		cats_m4s_audio *m = !strcasecmp(ext, "aac") ? cats_m4s_audio_open_adts(d, len)
+		                                           : cats_m4s_audio_open(d, len);
 		if (m) {
 			memset(au, 0, sizeof *au);
 			au->frames = (size_t)cats_m4s_audio_frames(m);
@@ -135,7 +138,7 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 			au->bits = 24;
 			s = m;
 			kind = 4;
-						*label = "AAC";
+			*label = "AAC";
 		}
 	}
 #endif
@@ -148,14 +151,19 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 #endif
 	if (!s && !strcasecmp(ext, "wav") && len > 44 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WAVE", 4)) {
 		size_t at = 12;
-		unsigned tag = 0, ch = 0, bits = 0, rate = 0;
+		unsigned tag = 0, ch = 0, bits = 0, rate = 0, valid = 0;
 		while (at + 8 <= len) {
 			uint64_t cl = d[at + 4] | (d[at + 5] << 8) | (d[at + 6] << 16) | ((uint32_t)d[at + 7] << 24);
 			if (!memcmp(d + at, "fmt ", 4) && cl >= 16 && at + 8 + 16 <= len) {
 				const uint8_t *f = d + at + 8;
 				tag = f[0] | (f[1] << 8); ch = f[2] | (f[3] << 8);
 				rate = f[4] | (f[5] << 8) | (f[6] << 16) | ((uint32_t)f[7] << 24); bits = f[14] | (f[15] << 8);
-				if (tag == 0xfffe && cl >= 26) tag = f[24] | (f[25] << 8);
+				valid = bits;
+				if (tag == 0xfffe && cl >= 40 && len - at >= 48) {
+					tag = f[24] | (f[25] << 8);
+					unsigned v = f[18] | (f[19] << 8);
+					if (v && v <= bits) valid = v;
+				}
 			} else if (!memcmp(d + at, "data", 4)) {
 				aplay_wavs *w;
 				at += 8;
@@ -163,7 +171,7 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 				if (tag != 1 || !ch || ch > 8 || (bits != 16 && bits != 24 && bits != 32)) break;
 				w = (aplay_wavs *)malloc(sizeof *w);
 				if (!w) break;
-				w->pcm = d + at; w->ch = ch; w->bps = bits / 8; w->frames = cl / (w->bps * ch);
+				w->pcm = d + at; w->ch = ch; w->valid = valid; w->bps = bits / 8; w->frames = cl / (w->bps * ch);
 				memset(au, 0, sizeof *au);
 				au->frames = (size_t)w->frames; au->channels = ch; au->sample_rate = rate; au->bits = bits;
 				s = w; kind = 6; *label = "WAV";
@@ -173,6 +181,11 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 		}
 	}
 #ifdef USE_CATS_EXTRA
+	if (!s && !strcasecmp(ext, "tta")) {
+		s = cats_tta_stream_open(d, len, au);
+		kind = 8;
+		*label = "TTA";
+	}
 	if (!s && !strcasecmp(ext, "ape")) {
 		s = cats_ape_stream_open(d, len, au);   /* NULL for <= 3.97 and 8 bit: whole-file path reports it */
 		kind = 7;
@@ -183,7 +196,6 @@ static int aplay_stream_open(uint8_t *d, size_t len, const char *ext, cats_audio
 	au->pcm = (int32_t *)malloc(4);  /* never read; keeps "has pcm" checks and cats_audio_free valid */
 	if (!au->pcm) { aplay_st.s = s; aplay_st.kind = kind; aplay_st.data = NULL; aplay_stream_close(); return 0; }
 	aplay_st.srcbits = au->bits ? au->bits : 16;
-	aplay_st.exact = kind != 2 && kind != 3 && kind != 4 && aplay_st.srcbits <= 16;
 	aplay_st.s = s;
 	aplay_st.kind = kind;
 	aplay_st.data = d;
@@ -230,6 +242,27 @@ static const int32_t *aplay_stream_read(uint64_t at, size_t n, unsigned ch)
 	}
 #endif
 #ifdef USE_CATS_EXTRA
+	if (aplay_st.kind == 8) {
+		cats_tta_stream *s = (cats_tta_stream *)aplay_st.s;
+		const size_t full = s->layout.full;
+		cats_tta_stream_seek(s, at);
+		while (got < n && s->pos < s->layout.frames) {
+			uint64_t end = (uint64_t)(s->pos / full + 1) * full;
+			if (end != aplay_st.tta_bad_end) {
+				size_t read = cats_tta_stream_read(s, n - got, aplay_st.buf + got * ch);
+				got += read;
+				if (read) continue;
+				aplay_st.tta_bad_end = end;
+				fprintf(stderr, "TTA: corrupt packet at frame %zu, muting packet\n", s->pos);
+			}
+			size_t skip = full - s->pos % full;
+			if (skip > n - got) skip = n - got;
+			if (skip > s->layout.frames - s->pos) skip = s->layout.frames - s->pos;
+			memset(aplay_st.buf + got * ch, 0, skip * ch * sizeof *aplay_st.buf);
+			s->pos += skip;
+			got += skip;
+		}
+	}
 	if (aplay_st.kind == 7) {
 		cats_ape_stream *s = (cats_ape_stream *)aplay_st.s;
 		if (cats_ape_stream_tell(s) != at) cats_ape_stream_seek(s, at);
@@ -246,6 +279,7 @@ static const int32_t *aplay_stream_read(uint64_t at, size_t n, unsigned ch)
 				: w->bps == 3 ? (int32_t)((p[0] << 8 | p[1] << 16 | (uint32_t)p[2] << 24)) >> 8
 				: (int32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24));
 		}
+		cats_pcm_align_valid(aplay_st.buf, got * ch, w->bps * 8, w->bps * 8, w->valid);
 	}
 	if (got < n) memset(aplay_st.buf + got * ch, 0, (n - got) * ch * sizeof(int32_t));
 	return aplay_st.buf;
@@ -291,27 +325,7 @@ static const double *aplay_stream_read_d(uint64_t at, size_t n, unsigned ch)
 	return aplay_st.dbuf;
 }
 
-/* interleaved int32 at `bits` significant bits -> s16 / float.
- * Reduction to 16 bit rounds (no truncation bias) and adds TPDF dither (+-1 LSB) so the
- * quantisation error of 24-bit sources / the MP3 float decode stays uncorrelated noise. */
-static uint32_t aplay_dither_state = 0x9e3779b9u;
-static inline int32_t aplay_tpdf(void)
-{
-	uint32_t x = aplay_dither_state;
-	int32_t a, b;
-	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-	a = (int32_t)(x & 0xffff);
-	x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-	b = (int32_t)(x & 0xffff);
-	aplay_dither_state = x;
-	return a + b - 65535; /* triangular, +-65535 (1.0 LSB = 65536) */
-}
-static double aplay_ns_err[16];   /* noise shaping state, per channel, in 16 bit LSB */
-/* Internal sample format is double (+-1.0): every decoder width up to 32 bit converts to it exactly, so
- * volume / dither / noise shaping run at full precision and only the last step reduces the width. */
-/* Bandwidth extension (on unless -B): cats_bwe.h on the double stream of MP3 / Vorbis / AAC.  Pull style: the stream is read
- * sequentially into the filter, which releases frames a little later; after a seek 2048 frames of lead-in are
- * fed first so the added band is complete from the wanted position on. */
+/* Optional high-band synthesis. Reset at mode changes and seeks. */
 static struct {
 	cats_bwe *b;
 	uint64_t next, fed;
@@ -360,158 +374,24 @@ static const double *aplay_src_read(uint64_t at, size_t n, unsigned ch)
 	return aplay_bwe.on ? aplay_bwe_read(at, n, ch) : aplay_stream_read_d(at, n, ch);
 }
 
-/* AAC (m4a / mp4 / m4b) and MP3 can legitimately go beyond full scale (loud masters, codec overshoot); Vorbis stays
- * untouched.  Clipping or a waveshaper would distort, and measuring the peak up front would mean decoding the track
- * twice.  Instead a look-ahead gain: when a peak over the ceiling shows up within the next APLAY_LIM_L (512) frames
- * the gain eases down to fit it, smoothly (no sample is changed on its own), and then STAYS there: the lowest gain
- * found so far applies to the rest of the track (and to anything played again after a seek).  A track that never
- * goes over is passed through untouched. */
-#define APLAY_LIM_L 512
-#define APLAY_LIM_T 0.9999   /* ceiling: the peak envelope never reaches 1.0 */
-
-/* Gain for a look-ahead peak p: only what would go over the ceiling is brought down to it. */
-static double aplay_lim_gain(double p)
+static int aplay_cats_chunk(OutRouter *r, const cats_audio *au, uint64_t at,
+                            size_t n, int lossy, int native, int eq, float *out)
 {
-	return p <= APLAY_LIM_T ? 1.0 : APLAY_LIM_T / p;
-}
-
-static struct {
-	double *x, *out, *g, *m;
-	size_t cap, ocap, wcap;
-	uint64_t at0, next;   /* frame of x[0]; the frame the next call must ask for */
-	size_t cnt;
-	unsigned ch;
-	int valid;
-} aplay_lim;
-
-static int aplay_lim_off;   /* -L */
-
-static double aplay_lim_g = 1.0;   /* the track gain: once something has gone over it only ever goes down */
-
-static void aplay_limit_reset(void) { aplay_lim.valid = 0; aplay_lim_g = 1.0; }
-
-static const double *aplay_limit_read(uint64_t at, size_t n, unsigned ch)
-{
-	const size_t L = APLAY_LIM_L;
-	size_t o, hist, W, i, j, c;
-	int over = 0;
-	if (!aplay_lim.valid || aplay_lim.next != at || aplay_lim.ch != ch) {
-		aplay_lim.at0 = at; aplay_lim.cnt = 0; aplay_lim.ch = ch; aplay_lim.valid = 1;
-	}
-	uint64_t need = at + n + L, have = aplay_lim.at0 + aplay_lim.cnt;
-	if (need > have) {
-		size_t add = (size_t)(need - have);
-		if ((aplay_lim.cnt + add) * ch > aplay_lim.cap) {
-			size_t nc = (aplay_lim.cnt + add) * ch * 2;
-			double *t = (double *)realloc(aplay_lim.x, nc * sizeof(double));
-			if (!t) { aplay_lim.valid = 0; return aplay_stream_read_d(at, n, ch); }
-			aplay_lim.x = t; aplay_lim.cap = nc;
-		}
-		const double *d = aplay_src_read(have, add, ch);
-		if (!d) { aplay_lim.valid = 0; return NULL; }
-		memcpy(aplay_lim.x + aplay_lim.cnt * ch, d, add * ch * sizeof(double));
-		aplay_lim.cnt += add;
-	}
-	o = (size_t)(at - aplay_lim.at0);
-	hist = o < 2 * L ? o : 2 * L;
-	W = hist + n + L;
-	const double *x = aplay_lim.x + (o - hist) * ch;   /* window start */
-	for (i = 0; i < W * ch && !over; i++) over = x[i] > APLAY_LIM_T || x[i] < -APLAY_LIM_T;
-	if (!over) {
-		aplay_lim.next = at + n;
-		goto trim;
-	}
-	if (aplay_lim.wcap < W) {
-		double *t = (double *)realloc(aplay_lim.g, W * 2 * sizeof(double));
-		double *u = t ? (double *)realloc(aplay_lim.m, W * 2 * sizeof(double)) : NULL;
-		if (t) aplay_lim.g = t;
-		if (u) aplay_lim.m = u;
-		if (!t || !u) { aplay_lim.valid = 0; return aplay_stream_read_d(at, n, ch); }
-		aplay_lim.wcap = W * 2;
-	}
-	if (aplay_lim.ocap < n * ch) {
-		double *t = (double *)realloc(aplay_lim.out, n * ch * sizeof(double));
-		if (!t) { aplay_lim.valid = 0; return aplay_stream_read_d(at, n, ch); }
-		aplay_lim.out = t; aplay_lim.ocap = n * ch;
-	}
-	for (j = 0; j < W; j++) {
-		double pk = 0;
-		for (c = 0; c < ch; c++) { double a = x[j * ch + c]; a = a < 0 ? -a : a; if (a > pk) pk = a; }
-		aplay_lim.g[j] = aplay_lim_gain(pk);
-	}
-	for (j = hist > L ? hist - L : 0; j < hist + n; j++) {   /* min over [j-L, j+L] */
-		size_t lo = j > L ? j - L : 0, hi = j + L < W ? j + L : W - 1;
-		double mn = 1.0;
-		for (i = lo; i <= hi; i++) if (aplay_lim.g[i] < mn) mn = aplay_lim.g[i];
-		aplay_lim.m[j] = mn;
-	}
-	for (i = 0; i < n; i++) {   /* mean of m over the L+1 frames up to this one */
-		size_t e = hist + i, lo = e > L ? e - L : 0, cntm = e - lo + 1;
-		double sum = 0;
-		for (j = lo; j <= e; j++) sum += aplay_lim.m[j];
-		sum /= (double)cntm;
-		if (sum < aplay_lim_g) aplay_lim_g = sum;   /* keep the lowest gain: the whole track follows it */
-		for (c = 0; c < ch; c++) aplay_lim.out[i * ch + c] = x[e * ch + c] * aplay_lim_g;
-	}
-	aplay_lim.next = at + n;
-trim:
-	{
-		const double *r = over ? aplay_lim.out : aplay_lim.x + o * ch;
-		if (!over) {
-			/* the pass-through pointer must survive the trim below: copy only when it would move */
-			if (aplay_lim.ocap < n * ch) {
-				double *t = (double *)realloc(aplay_lim.out, n * ch * sizeof(double));
-				if (!t) { aplay_lim.valid = 0; return NULL; }
-				aplay_lim.out = t; aplay_lim.ocap = n * ch;
-			}
-			if (aplay_lim_g < 1.0) for (size_t q = 0; q < n * ch; q++) aplay_lim.out[q] = r[q] * aplay_lim_g;
-			else memcpy(aplay_lim.out, r, n * ch * sizeof(double));
-			r = aplay_lim.out;
-		}
-		if (o + n > 2 * L) {
-			size_t drop = o + n - 2 * L;
-			memmove(aplay_lim.x, aplay_lim.x + drop * ch, (aplay_lim.cnt - drop) * ch * sizeof(double));
-			aplay_lim.at0 += drop; aplay_lim.cnt -= drop;
-		}
-		return r;
-	}
-}
-
-static void aplay_cats_chunk(const cats_audio *au, uint64_t at, size_t n, int float_output, void *out)
-{
-	const int lossy = aplay_st.s && (aplay_st.kind == 2 || aplay_st.kind == 3 || aplay_st.kind == 4);
-	const double *xd = lossy ? ((aplay_st.kind == 4 || aplay_st.kind == 2) && !aplay_lim_off ? aplay_limit_read(at, n, au->channels) : aplay_src_read(at, n, au->channels)) : NULL;
-	const int32_t *src = lossy ? NULL : aplay_st.s ? aplay_stream_read(at, n, au->channels) : au->pcm + (size_t)at * au->channels;
-	if (lossy ? !xd : !src) return;
-	size_t i, cnt = n * au->channels;
-	const unsigned bits = au->bits ? au->bits : 16;
-	const double k = ldexp(1.0, -(int)(aplay_st.s && !lossy ? (aplay_st.srcbits > 32 ? 31 : aplay_st.srcbits - 1) : (bits > 32 ? 31 : bits - 1)));   /* int32 at `bits` -> +-1.0 */
-#define APLAY_X(i) (xd ? xd[i] : (double)src[i] * k)
-	if (float_output) {
-		float *o = (float *)out;
-		for (i = 0; i < cnt; i++) o[i] = (float)APLAY_X(i);
+	unsigned ch = au->channels;
+	unsigned width = aplay_st.s ? aplay_st.srcbits : au->bits;
+	if (!width || width > 32) width = 16;
+	if (lossy) {
+		const double *x = aplay_src_read(at, n, ch);
+		if (!x) return -1;
+		if (native) return outr_native(r, NULL, x, NULL, 32, ch, n, eq);
+		for (size_t i = 0; i < n * ch; ++i) out[i] = (float)x[i];
 	} else {
-		int16_t *o = (int16_t *)out;
-		const unsigned nch = au->channels > 16 ? 16 : au->channels;
-		for (i = 0; i < cnt; i++) {
-			/* x on the 16 bit grid + TPDF dither (+-1 LSB) - the previous error of this channel (noise transfer
-			 * 1 - z^-1: the quantisation noise moves from the mid bands, where hearing is most sensitive, to
-			 * the top of the spectrum), then round.  A source that already is 16 bit is passed exactly. */
-			double x = APLAY_X(i) * 32768.0, q;
-			if (!xd && (aplay_st.s ? aplay_st.exact : bits <= 16)) {
-				q = x;
-			} else {
-				double *e = &aplay_ns_err[nch ? i % nch : 0];
-				double v = x + (double)aplay_tpdf() * (1.0 / 65536.0) - *e;
-				q = floor(v + 0.5);
-				q = q > 32767.0 ? 32767.0 : q < -32768.0 ? -32768.0 : q;
-				*e = q - v;
-				if (*e > 1.0) *e = 1.0; else if (*e < -1.0) *e = -1.0;
-			}
-			o[i] = (int16_t)(q > 32767.0 ? 32767.0 : q < -32768.0 ? -32768.0 : q);
-		}
+		const int32_t *x = aplay_st.s ? aplay_stream_read(at, n, ch) : au->pcm + at * ch;
+		if (!x) return -1;
+		if (native) return outr_native(r, x, NULL, NULL, width, ch, n, eq);
+		cats_pcm_to_f32(x, n * ch, width, out);
 	}
-#undef APLAY_X
+	return 0;
 }
 
 /* Segment playback (CUE tracks): frames [aplay_seg_start, aplay_seg_end) of the image.
@@ -535,14 +415,13 @@ static int aplay_cats_play(char *name, int format, int flag, const char *label, 
 	if (orig->pcm && orig->channels && (seg0 || seg1)) {
 		uint64_t e = seg1 && seg1 < orig->frames ? seg1 : orig->frames;
 		if (seg0 < e) {
-			view.pcm = orig->pcm + (size_t)seg0 * orig->channels;
+			if (!aplay_st.s) view.pcm = orig->pcm + (size_t)seg0 * orig->channels;
 			view.frames = e - seg0;
 		}
 	}
-	aplay_limit_reset();
-	aplay_lim_off = !!(flag & USE_NO_LIMIT);
-	aplay_bwe.on = !(flag & USE_NO_BWE);
-	aplay_bwe_reset(au->sample_rate, au->channels);
+	const int lossy = aplay_st.s && aplay_st.kind >= 2 && aplay_st.kind <= 4;
+	int previous = -1;
+	if (!format) format = lossy ? -32 : -(int)cats_pcm__bits(au->bits);
 #define cats_audio_free(x) do { if (!keep) { aplay_stream_close(); cats_audio_free(orig); } } while (0)
 	char codec_pcm[48], codec_dop[48], codec_mon[48];
 	OutRouter router;
@@ -551,10 +430,10 @@ static int aplay_cats_play(char *name, int format, int flag, const char *label, 
 	char dirbuf[PATH_MAX];
 	uint64_t c = 0, last_render_ns = 0;
 	const int float_output = format == SND_PCM_FORMAT_FLOAT_LE;
-	void *pcm_buf;
+	float *pcm_buf;
 
 	cats_stereo_init(&aplay_ps, au->sample_rate);
-	if (!au->frames || !au->channels || !au->sample_rate || !au->pcm) {
+	if (!au->frames || !au->channels || au->channels > 64 || !au->sample_rate || !au->pcm) {
 		fprintf(stderr, "Failed to decode (%s): %s\n", label, name);
 		cats_audio_free(au);
 		return 1;
@@ -565,7 +444,7 @@ static int aplay_cats_play(char *name, int format, int flag, const char *label, 
 		return 1;
 	}
 	init_crosstalk_cancellation(&xtc, au->sample_rate, au->channels == 1 ? 2 : au->channels);   /* mono is sent as the same signal on both channels */
-	pcm_buf = malloc((size_t)FRAMES * (au->channels == 1 ? 2 : au->channels) * (float_output ? sizeof(float) : sizeof(int16_t)));
+	pcm_buf = malloc((size_t)FRAMES * (au->channels == 1 ? 2 : au->channels) * sizeof(float));
 	if (!pcm_buf) {
 		outr_close(&router);
 		free_crosstalk_cancellation(&xtc);
@@ -605,22 +484,38 @@ static int aplay_cats_play(char *name, int format, int flag, const char *label, 
 	while (c < au->frames) {
 		size_t n = au->frames - c < FRAMES ? (size_t)(au->frames - c) : FRAMES;
 		int k;
-		aplay_cats_chunk(au, c, n, float_output, pcm_buf);
-		if (au->channels == 1) {   /* mono: left = the sample unchanged; right = the same (-P) or pseudo stereo */
-			if (float_output) {
-				float *o = (float *)pcm_buf;
-				if (flag & USE_NO_PSEUDO) for (size_t m = n; m-- > 0; ) o[2 * m] = o[2 * m + 1] = o[m];
-				else cats_stereo_f32(&aplay_ps, o, n, o);
-			} else {
-				int16_t *o = (int16_t *)pcm_buf;
-				if (flag & USE_NO_PSEUDO) for (size_t m = n; m-- > 0; ) o[2 * m] = o[2 * m + 1] = o[m];
-				else cats_stereo_i16(&aplay_ps, o, n, o);
+		int mode = correction_mode() & ((lossy ? CORR_BAND : 0) |
+		                                (au->channels == 1 ? CORR_MONO : 0));
+		if (mode != previous) {
+			memset(router.dither, 0, sizeof router.dither);
+			if (lossy) {
+				aplay_bwe.on = !!(mode & CORR_BAND);
+				aplay_bwe_reset(au->sample_rate, au->channels);
 			}
+			cats_stereo_init(&aplay_ps, au->sample_rate);
+			previous = mode;
 		}
-		if (flag & USE_CROSSTALK)
-			apply_crosstalk_cancellation(&xtc, pcm_buf, (int)n, au->channels == 1 ? 2 : au->channels, format);
-		if (float_output) outr_feed_float(&router, (const float *)pcm_buf, n);
-		else outr_feed_s16(&router, (const int16_t *)pcm_buf, n);
+		int native = !float_output && !router.use_dsd && !router.use_super_res &&
+		             !(flag & USE_CROSSTALK) && !(mode & CORR_MONO);
+		int eq = outr_equalizer_active(&router);
+		int protect = (correction_mode() & CORR_PEAK) &&
+		              (lossy || eq || mode || router.use_super_res || (flag & USE_CROSSTALK));
+		if (outr_peak_set(&router, protect)) break;
+		xtc.preserve_peaks = protect;
+		if (protect) mode |= CORR_PEAK;
+		if (router.pcm_open) ts.bits = snd_pcm_format_width(router.pcm.format);
+		snprintf(codec_pcm, sizeof codec_pcm, "%s %s", label,
+		         mode ? correction_name(mode) : eq ? "EQ" : native ? "PCM" : "F32");
+		if (aplay_cats_chunk(&router, au, c, n, lossy, native, eq, pcm_buf)) break;
+		if (!native) {
+			if (au->channels == 1) {
+				if (mode & CORR_MONO) cats_stereo_f32(&aplay_ps, pcm_buf, n, pcm_buf);
+				else for (size_t m = n; m-- > 0; ) pcm_buf[2*m] = pcm_buf[2*m+1] = pcm_buf[m];
+			}
+			if (flag & USE_CROSSTALK)
+				apply_crosstalk_cancellation(&xtc, pcm_buf, (int)n, router.channels, SND_PCM_FORMAT_FLOAT_LE);
+			outr_feed_float(&router, pcm_buf, n);
+		}
 
 		k = key(outr_audio(&router), &ts);
 		if (k == 'c') {
@@ -645,6 +540,7 @@ static int aplay_cats_play(char *name, int format, int flag, const char *label, 
 			if (target < 0) target = 0;
 			if ((uint64_t)target > au->frames) target = (int64_t)au->frames;
 			outr_discard_queued(&router);
+			previous = -1;
 			c = (uint64_t)target;
 			ts.cur = (double)c / au->sample_rate;
 			ts.note = k == KEY_RIGHT ? ">> +10s" : "<< -10s";
@@ -694,7 +590,7 @@ static int aplay_uwma_decode(const uint8_t *data, size_t len, cats_audio *au)
 	if (asf_demux(data, len, &a)) return CATS_ERR_FORMAT;
 	if ((a.tag != 0x160 && a.tag != 0x161) || a.channels < 1 || a.channels > 2) { asf_free(&a); return CATS_ERR_UNSUPPORTED; }
 	if (a.tag == 0x161) {
-		/* WMA v2: cats_wmav (float, bit reservoir / variable blocks / noise substitution done right).  The fixed point
+		/* WMA v2: cats_wmav (double, bit reservoir / variable blocks / noise substitution done right).  The fixed point
 		 * uwma core below loses sync on some real encoder streams (level wobbles), so it only serves v1. */
 		cats_wmav *w = cats_wmav_new(a.extra, a.extra_size, a.channels, a.rate, a.avg_bytes * 8, a.align);
 		if (w) {
@@ -703,8 +599,8 @@ static int aplay_uwma_decode(const uint8_t *data, size_t len, cats_audio *au)
 			cap = (size_t)(a.duration_100ns / 10000000.0 * a.rate + 4096) * a.channels + 4096;
 			pcm = (int32_t *)malloc(cap * sizeof *pcm);
 			for (i = 0; pcm && i < a.count; i++) {
-				const float *p;
-				int n = cats_wmav_packet(w, a.buf + a.off[i], a.len[i], &p);
+				const double *p;
+				int n = cats_wmav_packet_f64(w, a.buf + a.off[i], a.len[i], &p);
 				size_t m = n > 0 ? (size_t)n * a.channels : 0;
 				if (!m) continue;
 				if (ns + m > cap) {
@@ -715,8 +611,8 @@ static int aplay_uwma_decode(const uint8_t *data, size_t len, cats_audio *au)
 					pcm = r;
 				}
 				for (k = 0; k < m; k++) {
-					double v = floor((double)p[k] * sc + 0.5);
-					pcm[ns + k] = (int32_t)(v > top ? top : v < -sc ? -sc : v);
+					double v = floor(p[k] * sc + 0.5);
+					pcm[ns + k] = (int32_t)(v > top ? top : v < -sc ? -sc : v == v ? v : 0);
 				}
 				ns += m;
 			}
@@ -784,13 +680,55 @@ static const char *aplay_ext(const char *p)
 	return (d && (!s || d > s)) ? d + 1 : "";
 }
 
+#ifdef USE_CATS_EXTRA
+/* WVC contains lossless residuals, independent of the optional playback DSP. */
+static int aplay_wavpack_load(const char *path, const uint8_t *data, size_t len,
+                               cats_audio *au, const char **label)
+{
+	uint32_t flags;
+	*label = "WavPack";
+	int rc = cats_wavpack_audio_flags(data, len, &flags);
+	if (rc) return rc;
+	if (flags & 8u) {
+		size_t n = strlen(path);
+		char *file = (char *)malloc(n + 2);
+		if (!file) return CATS_ERR_NOMEM;
+		memcpy(file, path, n);
+		file[n + 1] = 0;
+		/* Try the original extension first, then common case variants. */
+		const char *suffix[] = {"wvc", "WVC"};
+		for (size_t i = 0; i < 4; i++) {
+			if (i < 2) file[n] = i ? 'C' : 'c';
+			else memcpy(file + n - 2, suffix[i - 2], 3);
+			struct stat st;
+			if (stat(file, &st) || !S_ISREG(st.st_mode)) continue;
+			size_t bytes;
+			uint8_t *cor = aplay_cats_slurp(file, &bytes);
+			rc = cor ? cats_wavpack_audio_decode_pair(data, len, cor, bytes, au) : CATS_ERR_DECODE;
+			free(cor);
+			if (rc == CATS_OK || rc == CATS_ERR_NOMEM) {
+				*label = "WavPack + WVC";
+				free(file);
+				return rc;
+			}
+			fprintf(stderr, "Invalid WavPack correction file: %s\n", file);
+			break;
+		}
+		free(file);
+		*label = "WavPack Hybrid";
+	} else if (flags & 128u) *label = "WavPack Float";
+	return cats_wavpack_audio_decode(data, len, au);
+}
+#endif
+
 /* extension table of the "extra" formats */
 #ifdef USE_CATS_EXTRA
 static const struct { const char *ext, *label; aplay_cats_decode_fn dec; } aplay_cats_extra[] = {
 	{"opus", "Opus", cats_opus_audio_decode}, {"alac", "ALAC", cats_alac_audio_decode},
 	{"wv", "WavPack", cats_wavpack_audio_decode}, {"tta", "TTA", cats_tta_audio_decode},
 	{"ac3", "AC-3", cats_ac3_audio_decode}, {"eac3", "E-AC-3", cats_eac3_audio_decode},
-	{"ec3", "E-AC-3", cats_eac3_audio_decode}, {"dts", "DTS", cats_dts_audio_decode},
+	{"ec3", "E-AC-3", cats_eac3_audio_decode}, {"dts", "DTS-HD XLL", cats_dts_audio_decode},
+	{"dtshd", "DTS-HD XLL", cats_dts_audio_decode},
 	{"caf", "CAF", cats_caf_audio_decode}, {"spx", "Speex", cats_speex_audio_decode},
 	{"qoa", "QOA", cats_qoa_audio_decode}, {"gsm", "GSM", cats_gsm_audio_decode},
 };
@@ -816,9 +754,16 @@ static int aplay_cats_load_raw(const char *path, cats_audio *au, const char **la
 	}
 #endif
 #ifdef USE_CATS_MP3
-	else if (!strcasecmp(x, "mp3") || !strcasecmp(x, "mp2")) {
-		*label = "MP3";
+	else if (!strcasecmp(x, "mp3") || !strcasecmp(x, "mp2") || !strcasecmp(x, "mp1")) {
+		*label = x[2] == '1' ? "MP1" : x[2] == '2' ? "MP2" : "MP3";
 		rc = cats_mpeg_audio_audio_decode24(d, len, au); /* keep the decoder's float precision */
+	}
+#endif
+#ifdef USE_CATS_FLAC
+	else if ((!strcasecmp(x, "ogg") || !strcasecmp(x, "oga")) && len >= 27 &&
+	         !memcmp(d, "OggS", 4) && len >= 32u + d[26] && !memcmp(d + 27 + d[26], "\177FLAC", 5)) {
+		*label = "Ogg FLAC";
+		rc = cats_flac_audio_decode(d, len, au);
 	}
 #endif
 #ifdef USE_CATS_VORBIS
@@ -842,8 +787,13 @@ static int aplay_cats_load_raw(const char *path, cats_audio *au, const char **la
 	else if (!strcasecmp(x, "m4a") || !strcasecmp(x, "mp4") || !strcasecmp(x, "aac") || !strcasecmp(x, "m4b")) {
 		*label = "AAC";
 #ifdef USE_CATS_EXTRA
-		if (memmem(d, len < 65536 ? len : 65536, "alac", 4) && (rc = cats_alac_audio_decode(d, len, au)) == CATS_OK) {
+		if ((rc = cats_alac_audio_decode(d, len, au)) == CATS_OK) {
 			*label = "ALAC";
+#ifdef USE_CATS_FLAC
+		} else if (cats_flac_mp4_probe(d, len)) {
+			*label = "FLAC (MP4)";
+			rc = cats_flac_audio_decode(d, len, au);
+#endif
 		} else {
 			cats_audio_free(au);
 			memset(au, 0, sizeof *au);
@@ -865,6 +815,13 @@ static int aplay_cats_load_raw(const char *path, cats_audio *au, const char **la
 	}
 #endif
 #ifdef USE_CATS_EXTRA
+	else if (!strcasecmp(x, "wav") && len >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WAVE", 4)) {
+		*label = "GSM WAV49";
+		rc = cats_gsm_audio_decode(d, len, au);
+	}
+	else if (!strcasecmp(x, "wv")) {
+		rc = aplay_wavpack_load(path, d, len, au, label);
+	}
 	else if (!strcasecmp(x, "ape")) {
 		*label = "APE";
 		rc = cats_ape_audio_decode(d, len, au);
@@ -874,6 +831,10 @@ static int aplay_cats_load_raw(const char *path, cats_audio *au, const char **la
 			if (!strcasecmp(x, aplay_cats_extra[i].ext)) {
 				*label = aplay_cats_extra[i].label;
 				rc = aplay_cats_extra[i].dec(d, len, au);
+				if (rc == CATS_ERR_FORMAT && aplay_cats_extra[i].dec == cats_caf_audio_decode) {
+					rc = cats_alac_audio_decode(d, len, au);
+					if (rc == CATS_OK) *label = "ALAC (CAF)";
+				}
 				break;
 			}
 	}
@@ -916,7 +877,7 @@ static int aplay_cats_play_path(char *name, int flag)
 	rc = aplay_cats_load_prog(name, &au, &label);
 	fprintf(stderr, "\r\033[K");
 #ifdef USE_CATS_AAC
-	if (rc != CATS_OK) {   /* HE-AAC (SBR) is not in cats-codec yet: the Helix based decoder plays it */
+	if (rc != CATS_OK && strcmp(label, "FLAC (MP4)")) {   /* HE-AAC (SBR) is not in cats-codec yet: the Helix based decoder plays it */
 		const char *x = aplay_ext(name);
 		if (!strcasecmp(x, "m4a") || !strcasecmp(x, "mp4") || !strcasecmp(x, "m4b") || !strcasecmp(x, "aac"))
 			return play_aac_uaac(name, flag);

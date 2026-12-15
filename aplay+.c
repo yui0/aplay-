@@ -62,6 +62,7 @@ int key(AUDIO *a, tui_state_t *ts)
 		cmd = c;
 	}
 
+	if (correction_key(c, ts)) return 0;
 	if (aplay_handle_device_keys(a, ts, c)) {
 		cmd = 0;
 		return 0;
@@ -136,6 +137,8 @@ void usage(FILE *fp, int argc, char **argv)
 	        "Options:\n"
 	        "-h                 Print this help message\n"
 	        "-d <device name>   Specify ALSA device [default: first openable hw:N,M]\n"
+	        "-I / -H / -Y       Enable peak protection / high band / pseudo stereo (default off)\n"
+	        "Playback keys      I peak, H high band, Y mono stereo, O corrections off\n"
 	        "-f                 Use 32-bit floating-point playback\n"
 	        "-r                 Recursively search directories\n"
 	        "-x                 Enable random playback\n"
@@ -146,9 +149,6 @@ void usage(FILE *fp, int argc, char **argv)
 	        "-v                 Verbose mode\n"
 	        "-V <volume>        Set ALSA mixer volume (0.0-1.0, default 1.0)\n"
 	        "-c                 Enable crosstalk cancellation\n"
-	        "-B                 No pseudo high band for band limited MP3/Vorbis/AAC (default: added automatically when the cutoff is below 16 kHz)\n"
-	        "-L                 No limiter on AAC (m4a/mp4) and MP3: by default the gain of the track is lowered, once, when a peak would exceed full scale\n"
-	        "-P                 Mono sources: same signal on both channels (default: pseudo stereo, right channel decorrelated by all-pass filters)\n"
 	        "-D <meters>        Speaker distance for crosstalk cancellation\n"
 	        "-T                 Enable test mode (sine wave: left, right, pan)\n"
 	        "-e                 Start playback with real-time PCM->DSD64 (DoP)\n"
@@ -190,11 +190,17 @@ int main(int argc, char *argv[])
 	int device_specified = 0;
 
 	parg_init(&ps);
-	while ((c = parg_getopt(&ps, argc, argv, "hd:frxs:t:pclvDT:V:eo:PBL")) != -1) {
+	while ((c = parg_getopt(&ps, argc, argv, "hd:frxs:t:pclvDT:V:eo:PBLHIY")) != -1) {
 		switch (c) {
 		case 1:  dir = (char*)ps.optarg; break;
 		case 'd': aplay_copy_dev(ps.optarg); device_specified = 1; break;
 		case 'f': flag |= USE_FLOAT32; break;
+		case 'H': correction |= CORR_BAND; break;
+		case 'I': correction |= CORR_PEAK; break;
+		case 'Y': correction |= CORR_MONO; break;
+		case 'B': correction &= ~CORR_BAND; break;
+		case 'L': correction &= ~CORR_PEAK; break;
+		case 'P': correction &= ~CORR_MONO; break;
 		case 'r': flag |= LS_RECURSIVE; break;
 		case 'x': flag |= LS_RANDOM; break;
 		case 's':
@@ -211,9 +217,6 @@ int main(int argc, char *argv[])
 			clock = 1;
 			break;
 		}
-		case 'P': flag |= USE_NO_PSEUDO; break;
-		case 'B': flag |= USE_NO_BWE; break;
-		case 'L': flag |= USE_NO_LIMIT; break;
 		case 'c':
 			flag |= USE_CROSSTALK;
 			printf("Crosstalk cancellation enabled.\n");

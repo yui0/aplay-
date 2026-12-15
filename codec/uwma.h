@@ -3758,7 +3758,7 @@ static void wma_lsp_to_curve_init(WMADecodeContext *s, int frame_len)
     {
         m = (1 << LSP_POW_BITS) + i;
         a = m * (0x8000 / (1 << LSP_POW_BITS)); /* PJJ */
-        a = pow_a_table[++ix];  /* PJJ : further refinement */
+        a = pow_a_table[ix++];  /* PJJ : further refinement */
         s->lsp_pow_m_table1[i] = 2 * a - b;
         s->lsp_pow_m_table2[i] = b - a;
         b = a;

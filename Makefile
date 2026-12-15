@@ -54,10 +54,12 @@ $(PROGRAM): % : %.o
 .PHONY: ui
 ui: $(UI_PROGRAM)
 
-$(UI_PROGRAM): aplay+ui.c aplay+engine.h aplay+cats.h luna-ui/luna-ui.h luna-wm/luna-wm-client.h
+CODEC_HEADERS := $(wildcard cats-codec/*.h)
+
+$(UI_PROGRAM): aplay+ui.c $(CODEC_HEADERS) aplay+engine.h aplay+cats.h luna-ui/luna-ui.h luna-wm/luna-wm-client.h
 	$(CC) $(CFLAGS) $(UI_EXTRA) -o $@ aplay+ui.c $(UI_LDFLAGS)
 
-%.o : %.c aplay+engine.h aplay+cats.h $(HEAD)
+%.o : %.c $(CODEC_HEADERS) aplay+engine.h aplay+cats.h $(HEAD)
 	$(CC) $(CFLAGS) -c $(@F:.o=.c) -o $@
 
 .PHONY: clean
@@ -70,3 +72,6 @@ depend: $(OBJS:.o=.c)
 	-@ for i in $^; do cpp -MM $$i | sed "s/\ [_a-zA-Z0-9][_a-zA-Z0-9]*\.c//g" >> _depend.inc; done
 
 -include _depend.inc
+
+aplay+.o $(UI_PROGRAM): $(wildcard cats-codec/*.h)
+aplay+.o $(UI_PROGRAM): codec/uwma.h alsa.h tui.h

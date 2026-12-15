@@ -46,6 +46,7 @@
  */
 #define AUDIO_release aplay_audio_release_drain
 #include "alsa.h"
+#include "cats-codec/cats_pcm.h"
 #undef AUDIO_release
 static inline void AUDIO_release(AUDIO *thiz)
 {
@@ -67,9 +68,6 @@ static inline void AUDIO_release(AUDIO *thiz)
 #define USE_TEST_MODE  512
 #define USE_DSD_ENCODE 1024
 #define USE_SUPER_RES  2048
-#define USE_NO_LIMIT   16384  /* -L: no look-ahead gain limiter on AAC (m4a / mp4) and MP3 */
-#define USE_NO_BWE     8192   /* -B: no pseudo high band above the cutoff of a band limited lossy source (default: added when the cutoff is below 16 kHz) */
-#define USE_NO_PSEUDO  4096   /* -P: mono sources are not turned into pseudo stereo (same signal on both channels) */
 
 // ---- Audio render constants ----
 /*
@@ -98,8 +96,8 @@ static inline void AUDIO_release(AUDIO *thiz)
 #define KEY_RIGHT 1004
 
 // ---- Format-filter cycle (used in key(); statics so each TU has its own copy) ----
-static const char *fmt_cycle[] = { NULL, "flac", "mp3", "m4a", "ogg", "wav", "wma", "dsf", "dff",
-	"opus", "alac", "wv", "tta", "ac3", "dts", "caf", "spx", "qoa", "ape", "cue" };
+static const char *fmt_cycle[] = { NULL, "flac", "mp3", "mp2", "mp1", "m4a", "ogg", "wav", "wma", "dsf", "dff",
+	"opus", "alac", "wv", "tta", "ac3", "dts", "caf", "spx", "gsm", "qoa", "ape", "cue" };
 static const int   fmt_cycle_n = sizeof(fmt_cycle) / sizeof(fmt_cycle[0]);
 static int         fmt_filter_idx = 0;
 
@@ -216,6 +214,7 @@ int  aplay_handle_device_keys(AUDIO *a, tui_state_t *ts, int c);
 #  ifndef APLAY_PCM_BITS
 #  define APLAY_PCM_BITS 32
 #  endif
+#  define CATS_AUDIO_DECODE_BITS APLAY_PCM_BITS
 #  define CATS_MP3_PCM_BITS APLAY_PCM_BITS
 #  define CATS_VORBIS_PCM_BITS APLAY_PCM_BITS
 #  include "cats-codec/cats_flac.h"
@@ -294,6 +293,28 @@ int    track_index = 0, track_total = 0;
 // original command-line flag before starting each new track, so the c/e
 // state carries over correctly from one track to the next.
 int g_flag_diff = 0;
+
+/* Only the playback thread changes these settings. The GUI reads a snapshot. */
+enum { CORR_PEAK = 1, CORR_BAND = 2, CORR_MONO = 4 };
+static int correction;
+static int correction_mode(void) { return __atomic_load_n(&correction, __ATOMIC_RELAXED); }
+static const char *correction_name(int mode)
+{
+	static const char *names[] = { "Off", "Peak", "High band", "Peak + band",
+		"Stereo", "Peak + stereo", "Band + stereo", "Peak + band + stereo" };
+	return names[mode & 7];
+}
+static int correction_key(int k, tui_state_t *ts)
+{
+	if (k >= 'A' && k <= 'Z') k += 'a' - 'A';
+	int bit = k == 'i' ? CORR_PEAK : k == 'h' ? CORR_BAND : k == 'y' ? CORR_MONO : 0;
+	if (!bit && k != 'o') return 0;
+	int mode = bit ? correction_mode() ^ bit : 0;
+	__atomic_store_n(&correction, mode, __ATOMIC_RELAXED);
+	cmd = 0;
+	if (ts) { ts->note = correction_name(mode); tui_render(ts); }
+	return 1;
+}
 
 // -o <path>: when set, every DSD-encoded chunk (whichever track/route produced
 // it) is also appended here as a raw bitstream, in addition to (or instead of,
@@ -882,6 +903,22 @@ static void dsdaccum_flush(DsdAccum *ac, DsdSink *sink)
 // OutRouter: routes decoded audio to normal PCM or DSD(DoP), with live
 // switching. Conversion and DSP buffers are allocated only when required.
 // ============================================================
+/* Peak detection follows DSP, before the output is clipped or rounded.
+ * Each channel shares the same gain. The final 32 frames of look-ahead
+ * allow the gain to settle before the interpolator's first contributing tap. */
+enum { APLAY_SMOOTH = 256, APLAY_HALF = CATS_PCM_TAPS / 2,
+       APLAY_AHEAD = 2 * APLAY_SMOOTH + APLAY_HALF,
+       APLAY_DELAY = APLAY_AHEAD + APLAY_HALF, APLAY_PAD = APLAY_HALF - 1,
+       APLAY_PEAK_BLOCK = FRAMES > APLAY_DELAY ? FRAMES : APLAY_DELAY };
+typedef struct {
+	cats_pcm_peak_filter filter;
+	size_t queued;
+	unsigned pos;
+	int primed;
+	double target, gain, sum[2], history[2][APLAY_SMOOTH];
+	double samples[]; /* left context, pending frames, current block, output */
+} AplayPeak;
+
 typedef struct {
 	int use_dsd;
 	int use_super_res;
@@ -892,6 +929,9 @@ typedef struct {
 
 	AUDIO pcm;
 	int pcm_open;
+	int pcm_error;
+	cats_pcm_dither dither[64];
+	AplayPeak *peak;
 
 	DsdSink dsd;
 	int dsd_open;
@@ -905,20 +945,27 @@ typedef struct {
 
 	/* Allocated only when the enabled EQ has a non-flat setting. */
 	float *eq_scratch;
-	float *eq_z1;
-	float *eq_z2;
-	float eq_b0[APLAY_EQ_BANDS];
-	float eq_b1[APLAY_EQ_BANDS];
-	float eq_b2[APLAY_EQ_BANDS];
-	float eq_a1[APLAY_EQ_BANDS];
-	float eq_a2[APLAY_EQ_BANDS];
-	float eq_preamp_gain;
+	double *eq_z1;
+	double *eq_z2;
+	double eq_b0[APLAY_EQ_BANDS];
+	double eq_b1[APLAY_EQ_BANDS];
+	double eq_b2[APLAY_EQ_BANDS];
+	double eq_a1[APLAY_EQ_BANDS];
+	double eq_a2[APLAY_EQ_BANDS];
+	double eq_preamp_gain;
 	unsigned int eq_revision;
 	unsigned int eq_active_mask;
 	unsigned char eq_active_idx[APLAY_EQ_BANDS];
 	int eq_active_count;
 	int eq_processing;
 } OutRouter;
+
+static int outr_peak_set(OutRouter *r, int enabled);
+static void outr_peak_discard(OutRouter *r)
+{
+	free(r->peak);
+	r->peak = NULL;
+}
 
 static int outr_ensure_i16_scratch(OutRouter *r)
 {
@@ -971,9 +1018,9 @@ static int outr_ensure_equalizer(OutRouter *r)
 	if (!r->eq_scratch)
 		r->eq_scratch = (float *)malloc(samples * sizeof(float));
 	if (!r->eq_z1)
-		r->eq_z1 = (float *)calloc(states, sizeof(float));
+		r->eq_z1 = (double *)calloc(states, sizeof(double));
 	if (!r->eq_z2)
-		r->eq_z2 = (float *)calloc(states, sizeof(float));
+		r->eq_z2 = (double *)calloc(states, sizeof(double));
 	if (!r->eq_scratch || !r->eq_z1 || !r->eq_z2) {
 		free(r->eq_scratch);
 		free(r->eq_z1);
@@ -989,7 +1036,7 @@ static int outr_ensure_equalizer(OutRouter *r)
 /* Refresh only after a GUI-side setting change. Returns whether DSP is needed. */
 static int outr_refresh_equalizer(OutRouter *r)
 {
-	const float q = 1.41421356237f;
+	const double q = 1.41421356237;
 	unsigned int revision;
 	unsigned int old_mask;
 	int old_processing;
@@ -1010,30 +1057,30 @@ static int outr_refresh_equalizer(OutRouter *r)
 
 	r->eq_revision = revision;
 	r->eq_preamp_gain = preamp_tenths == 0
-		? 1.0f : powf(10.0f, preamp_tenths * (1.0f / 200.0f));
+		? 1.0 : pow(10.0, preamp_tenths * (1.0 / 200.0));
 
 	for (int band = 0; band < APLAY_EQ_BANDS; ++band) {
 		int gain_tenths = __atomic_load_n(&g_eq_band_tenths[band],
 		                                  __ATOMIC_RELAXED);
-		float frequency = g_eq_frequencies[band];
+		double frequency = g_eq_frequencies[band];
 		if (!enabled || gain_tenths == 0 ||
-		    frequency >= (float)r->sample_rate * 0.48f)
+		    frequency >= (double)r->sample_rate * 0.48)
 			continue;
 
-		float gain_db = gain_tenths * 0.1f;
-		float a = powf(10.0f, gain_db * 0.025f);
-		float w0 = 6.2831853071795864769f * frequency /
-		           (float)r->sample_rate;
-		float cw = cosf(w0);
-		float alpha = sinf(w0) / (2.0f * q);
-		float a0 = 1.0f + alpha / a;
-		float inv_a0 = 1.0f / a0;
+		double gain_db = gain_tenths * 0.1;
+		double a = pow(10.0, gain_db * 0.025);
+		double w0 = 6.2831853071795864769 * frequency /
+		           (double)r->sample_rate;
+		double cw = cos(w0);
+		double alpha = sin(w0) / (2.0 * q);
+		double a0 = 1.0 + alpha / a;
+		double inv_a0 = 1.0 / a0;
 
-		r->eq_b0[band] = (1.0f + alpha * a) * inv_a0;
-		r->eq_b1[band] = (-2.0f * cw) * inv_a0;
-		r->eq_b2[band] = (1.0f - alpha * a) * inv_a0;
-		r->eq_a1[band] = (-2.0f * cw) * inv_a0;
-		r->eq_a2[band] = (1.0f - alpha / a) * inv_a0;
+		r->eq_b0[band] = (1.0 + alpha * a) * inv_a0;
+		r->eq_b1[band] = (-2.0 * cw) * inv_a0;
+		r->eq_b2[band] = (1.0 - alpha * a) * inv_a0;
+		r->eq_a1[band] = (-2.0 * cw) * inv_a0;
+		r->eq_a2[band] = (1.0 - alpha / a) * inv_a0;
 		r->eq_active_idx[active_count++] = (unsigned char)band;
 		mask |= 1u << band;
 	}
@@ -1051,13 +1098,13 @@ static int outr_refresh_equalizer(OutRouter *r)
 		return 0;
 	}
 
-	/* Starting DSP or changing which filters exist must not reuse unrelated
-	 * delay state. Gain-only changes retain state and therefore remain smooth. */
-	if (!old_processing || old_mask != mask) {
-		size_t states = (size_t)APLAY_EQ_BANDS *
-		                (size_t)r->channels;
-		memset(r->eq_z1, 0, states * sizeof(float));
-		memset(r->eq_z2, 0, states * sizeof(float));
+	/* A newly enabled band needs clean history. Preserve the tails of
+	 * all other filters when a slider crosses zero. */
+	for (int band = 0; band < APLAY_EQ_BANDS; ++band) {
+		if (old_processing && (old_mask & (1u << band))) continue;
+		size_t offset = (size_t)band * r->channels;
+		memset(r->eq_z1 + offset, 0, r->channels * sizeof *r->eq_z1);
+		memset(r->eq_z2 + offset, 0, r->channels * sizeof *r->eq_z2);
 	}
 	return 1;
 }
@@ -1072,52 +1119,44 @@ static int outr_equalizer_active(OutRouter *r)
 	return r->eq_processing;
 }
 
-static const float *outr_apply_equalizer(OutRouter *r,
-                                         const float *src,
-                                         size_t frames)
+/* Keep all cascaded biquads in double precision. In particular, at
+ * high sample rates the bass poles are very close to the unit circle. */
+static inline double outr_eq_sample(OutRouter *r, unsigned ch, double sample)
 {
-	size_t samples;
-	if (!r || !src || frames == 0) return src;
-	if (!outr_equalizer_active(r)) return src;
-	if (!r->eq_scratch || !r->eq_z1 || !r->eq_z2) return src;
-
-	samples = frames * (size_t)r->channels;
-	if (r->eq_active_count == 0) {
-		for (size_t i = 0; i < samples; ++i)
-			r->eq_scratch[i] =
-				aplay_clampf(src[i] * r->eq_preamp_gain);
-		return r->eq_scratch;
-	}
-
-	for (size_t frame = 0; frame < frames; ++frame) {
-		for (int ch = 0; ch < r->channels; ++ch) {
-			size_t p = frame * (size_t)r->channels + (size_t)ch;
-			float x = src[p] * r->eq_preamp_gain;
-			for (int ai = 0; ai < r->eq_active_count; ++ai) {
-				int band = r->eq_active_idx[ai];
-				size_t s = (size_t)band *
-				           (size_t)r->channels + (size_t)ch;
-				float y = r->eq_b0[band] * x + r->eq_z1[s];
-				r->eq_z1[s] = r->eq_b1[band] * x -
-				              r->eq_a1[band] * y + r->eq_z2[s];
-				r->eq_z2[s] = r->eq_b2[band] * x -
-				              r->eq_a2[band] * y;
-				x = y;
-			}
-			r->eq_scratch[p] = aplay_clampf(x);
-		}
-	}
-
-	/* Flush extremely small state once per block, not inside the hot loop. */
+	double x = isfinite(sample) ? sample * r->eq_preamp_gain : 0.0;
 	for (int ai = 0; ai < r->eq_active_count; ++ai) {
 		int band = r->eq_active_idx[ai];
+		size_t s = (size_t)band * r->channels + ch;
+		double y = r->eq_b0[band] * x + r->eq_z1[s];
+		r->eq_z1[s] = r->eq_b1[band] * x - r->eq_a1[band] * y + r->eq_z2[s];
+		r->eq_z2[s] = r->eq_b2[band] * x - r->eq_a2[band] * y;
+		x = y;
+	}
+	return x;
+}
+
+static void outr_eq_cleanup(OutRouter *r)
+{
+	for (int ai = 0; ai < r->eq_active_count; ++ai) {
+		size_t offset = (size_t)r->eq_active_idx[ai] * r->channels;
 		for (int ch = 0; ch < r->channels; ++ch) {
-			size_t s = (size_t)band *
-			           (size_t)r->channels + (size_t)ch;
-			if (fabsf(r->eq_z1[s]) < 1.0e-20f) r->eq_z1[s] = 0.0f;
-			if (fabsf(r->eq_z2[s]) < 1.0e-20f) r->eq_z2[s] = 0.0f;
+			size_t s = offset + ch;
+			if (fabs(r->eq_z1[s]) < 1e-24) r->eq_z1[s] = 0;
+			if (fabs(r->eq_z2[s]) < 1e-24) r->eq_z2[s] = 0;
 		}
 	}
+}
+
+static const float *outr_apply_equalizer(OutRouter *r, const float *src, size_t frames)
+{
+	if (!src || !frames || !outr_equalizer_active(r)) return src;
+	for (size_t i = 0; i < frames; ++i)
+		for (int ch = 0; ch < r->channels; ++ch) {
+			size_t k = i * r->channels + ch;
+			float y = (float)outr_eq_sample(r, ch, src[k]);
+			r->eq_scratch[k] = r->peak ? y : aplay_clampf(y);
+		}
+	outr_eq_cleanup(r);
 	return r->eq_scratch;
 }
 
@@ -1138,9 +1177,10 @@ static void outr_open_pcm(OutRouter *r)
 {
 	if (r->pcm_open) return;
 	if (r->dsd_open) outr_close_dsd(r, 0);
-	if (AUDIO_init(&r->pcm, r->dev_buf, r->sample_rate,
-	               r->channels, AUDIO_PERIOD_FRAMES, 1, r->format) == 0)
-		r->pcm_open = 1;
+	int rc = AUDIO_init(&r->pcm, r->dev_buf, r->sample_rate,
+	               r->channels, AUDIO_PERIOD_FRAMES, 1, r->format);
+	r->pcm_error = rc < 0;
+	r->pcm_open = rc == 0;
 }
 
 static void outr_open_dsd(OutRouter *r)
@@ -1221,6 +1261,7 @@ static int outr_wait_open(OutRouter *r, tui_state_t *ts)
 			return 0;
 		}
 
+		if (r->pcm_error) return -1;
 		if (!announced) {
 			fprintf(stderr,
 			        "aplay+: device '%s' busy — waiting "
@@ -1328,6 +1369,7 @@ static int outr_init(OutRouter *r, const char *dev_name,
 
 static void outr_toggle(OutRouter *r)
 {
+	outr_peak_set(r, 0);
 	r->use_dsd = !r->use_dsd;
 	if (r->use_dsd) outr_open_dsd(r);
 	else outr_open_pcm(r);
@@ -1364,6 +1406,8 @@ static int outr_output_rate(OutRouter *r)
 static void outr_discard_queued(OutRouter *r)
 {
 	if (!r) return;
+	outr_peak_discard(r);
+	memset(r->dither, 0, sizeof r->dither);
 	if (r->pcm_open) aplay_audio_discard_queue(&r->pcm);
 	if (r->dsd_open) {
 		AUDIO *a = r->dsd.monitor_mode ? &r->dsd.mon_a : &r->dsd.a;
@@ -1374,8 +1418,8 @@ static void outr_discard_queued(OutRouter *r)
 	r->sr_have_prev = 0;
 	if (r->eq_z1 && r->eq_z2) {
 		size_t states = (size_t)APLAY_EQ_BANDS * (size_t)r->channels;
-		memset(r->eq_z1, 0, states * sizeof(float));
-		memset(r->eq_z2, 0, states * sizeof(float));
+		memset(r->eq_z1, 0, states * sizeof(double));
+		memset(r->eq_z2, 0, states * sizeof(double));
 	}
 }
 
@@ -1383,6 +1427,7 @@ static void outr_discard_queued(OutRouter *r)
 static void outr_abort(OutRouter *r)
 {
 	if (!r) return;
+	outr_peak_discard(r);
 	if (r->pcm_open || r->pcm.handle || r->pcm.buffer) {
 		aplay_audio_abort_close(&r->pcm);
 		r->pcm_open = 0;
@@ -1394,6 +1439,7 @@ static void outr_abort(OutRouter *r)
 static void outr_close(OutRouter *r)
 {
 	if (!r) return;
+	outr_peak_set(r, 0);
 	if (g_active_router_ptr == r) g_active_router_ptr = NULL;
 	if (r->pcm_open || r->pcm.handle || r->pcm.buffer) AUDIO_close(&r->pcm);
 	outr_close_dsd(r, 1);
@@ -1448,6 +1494,153 @@ static float aplay_clampf(float v)
 	return v;
 }
 
+/* Integer sources are right aligned. Only DSP and actual precision
+ * reduction go through the quantizer. Never round a 32-bit source via float. */
+static int outr_write_integer(OutRouter *r, const int32_t *src, const double *dbl,
+                       const float *flt, unsigned width, unsigned in_ch, size_t n, int apply_eq)
+{
+	int16_t storage[FRAMES * 8 * 2];
+	uint8_t *block = (uint8_t *)storage;
+	unsigned ch = r->channels;
+	if (!in_ch || ch > 64 || (ch != in_ch && !(in_ch == 1 && ch == 2))) return -1;
+	if (outr_ensure_open(r) < 0 || !r->pcm_open) return -1;
+	unsigned bits = snd_pcm_format_width(r->pcm.format);
+	unsigned bytes = snd_pcm_format_physical_width(r->pcm.format) / 8;
+	if (bytes < 2 || bytes > 4 || width < 1 || width > 32) return -1;
+	double scale = ldexp(1.0, 1 - (int)width);
+	while (n) {
+		size_t count = sizeof storage / (ch * bytes);
+		if (count > n) count = n;
+		if (!apply_eq && src && width == 16 && bits == 16 && ch == in_ch) {
+			cats_pcm_pack_s16(src, count * ch, (int16_t *)block);
+		} else for (size_t i = 0; i < count; i++) {
+			for (unsigned c = 0; c < in_ch; c++) {
+				size_t k = i * in_ch + c;
+				int32_t q;
+				if (!apply_eq && src && bits >= width)
+					q = (int32_t)((uint32_t)src[k] << (bits - width));
+				else {
+					double x = src ? src[k] * scale : dbl ? dbl[k] : flt[k];
+					if (apply_eq) x = outr_eq_sample(r, c, x);
+					q = cats_pcm_quantize(x, bits, bits < 32 ? &r->dither[c] : NULL, c);
+				}
+				cats_pcm_store_le(block + (i * ch + c) * bytes, q, bytes);
+				if (ch != in_ch) cats_pcm_store_le(block + (i * ch + 1) * bytes, q, bytes);
+			}
+		}
+		if (AUDIO_play(&r->pcm, (char *)block, (int)count) != (int)count) return -1;
+		if (src) src += count * in_ch;
+		if (dbl) dbl += count * in_ch;
+		if (flt) flt += count * in_ch;
+		n -= count;
+	}
+	if (apply_eq) outr_eq_cleanup(r);
+	AUDIO_wait(&r->pcm, AUDIO_WAIT_MS);
+	return 0;
+}
+
+static inline void outr_peak_observe(AplayPeak *p, const double *x, unsigned ch)
+{
+	double peak = cats_pcm_peak_at(&p->filter, x, ch);
+	if (peak * p->target > 1.0) p->target = 0.9999 / peak;
+}
+
+/* Process only frames with complete look-ahead. At EOF, zero padding
+ * supplies the missing context but is never sent to the device. */
+static int outr_peak_emit(OutRouter *r, int finish)
+{
+	AplayPeak *p = r->peak;
+	unsigned ch = r->channels;
+	double *x = p->samples;
+	double *out = x + (APLAY_PAD + APLAY_DELAY + APLAY_PEAK_BLOCK) * ch;
+	if (!p->queued || (!finish && p->queued <= APLAY_DELAY)) return 0;
+	size_t n = finish ? p->queued : p->queued - APLAY_DELAY;
+	if (finish) memset(x + (APLAY_PAD + p->queued) * ch, 0, APLAY_DELAY * ch * sizeof(double));
+	if (!p->primed) {
+		for (size_t i = 0; i < APLAY_AHEAD; ++i) outr_peak_observe(p, x + i * ch, ch);
+		p->gain = p->target;
+		for (int k = 0; k < 2; ++k) {
+			p->sum[k] = p->target * APLAY_SMOOTH;
+			for (int j = 0; j < APLAY_SMOOTH; ++j) p->history[k][j] = p->target;
+		}
+		p->primed = 1;
+	}
+	for (size_t i = 0; i < n; ++i) {
+		outr_peak_observe(p, x + (i + APLAY_AHEAD) * ch, ch);
+		double g = p->target;
+		for (int k = 0; k < 2; ++k) {
+			double *old = &p->history[k][p->pos];
+			p->sum[k] += g - *old;
+			*old = g;
+			g = p->sum[k] / APLAY_SMOOTH;
+		}
+		p->pos = (p->pos + 1) % APLAY_SMOOTH;
+		p->gain = fmin(p->gain, fmax(p->target, g));
+		for (unsigned c = 0; c < ch; ++c)
+			out[i*ch+c] = x[(APLAY_PAD+i)*ch+c] * p->gain;
+	}
+	p->queued -= n;
+	if (!finish) memmove(x, x + n * ch, (APLAY_PAD + p->queued) * ch * sizeof(double));
+	if (!r->use_dsd && r->format < 0)
+		return outr_write_integer(r, NULL, out, NULL, 32, ch, n, 0);
+	if (outr_ensure_s16_f32(r)) return -1;
+	float *f = r->s16_f32;
+	for (size_t i = 0; i < n * ch; ++i) f[i] = (float)out[i];
+	if (r->use_dsd) dsdaccum_feed_f32(&r->accum, &r->dsd, f, n);
+	else {
+		if (AUDIO_play(&r->pcm, (char *)f, (int)n) != (int)n) return -1;
+		AUDIO_wait(&r->pcm, AUDIO_WAIT_MS);
+	}
+	return 0;
+}
+
+static int outr_peak_set(OutRouter *r, int enabled)
+{
+	if (!!r->peak == !!enabled) return 0;
+	if (!enabled) {
+		int rc = outr_peak_emit(r, 1);
+		outr_peak_discard(r);
+		return rc;
+	}
+	if (r->channels < 1 || r->channels > 64) return -1;
+	size_t count = (APLAY_PAD + APLAY_DELAY + 2 * APLAY_PEAK_BLOCK) * (size_t)r->channels;
+	r->peak = calloc(1, sizeof(AplayPeak) + count * sizeof(double));
+	if (!r->peak) return -1;
+	cats_pcm_peak_init(&r->peak->filter);
+	r->peak->target = 1;
+	return 0;
+}
+
+static int outr_native(OutRouter *r, const int32_t *src, const double *dbl,
+                       const float *flt, unsigned width, unsigned in_ch, size_t n, int apply_eq)
+{
+	if (!r->peak) return outr_write_integer(r, src, dbl, flt, width, in_ch, n, apply_eq);
+	unsigned ch = r->channels;
+	if (in_ch != ch && !(in_ch == 1 && ch == 2)) return -1;
+	double scale = ldexp(1.0, 1 - (int)width);
+	while (n) {
+		size_t count = n > FRAMES ? FRAMES : n;
+		double *to = r->peak->samples + (APLAY_PAD + r->peak->queued) * ch;
+		for (size_t i = 0; i < count; ++i) {
+			for (unsigned c = 0; c < in_ch; ++c) {
+				size_t k = i * in_ch + c;
+				double v = src ? src[k] * scale : dbl ? dbl[k] : flt[k];
+				if (!isfinite(v)) v = 0;
+				to[i*ch+c] = apply_eq ? outr_eq_sample(r, c, v) : v;
+			}
+			if (ch != in_ch) to[i*ch+1] = to[i*ch];
+		}
+		r->peak->queued += count;
+		if (outr_peak_emit(r, 0)) return -1;
+		if (src) src += count * in_ch;
+		if (dbl) dbl += count * in_ch;
+		if (flt) flt += count * in_ch;
+		n -= count;
+	}
+	if (apply_eq) outr_eq_cleanup(r);
+	return 0;
+}
+
 static void outr_feed_float(OutRouter *r,
                             const float *pcm, size_t frames)
 {
@@ -1471,7 +1664,7 @@ static void outr_feed_float(OutRouter *r,
 	 * pass the decoder buffer straight to ALSA without copying, clipping,
 	 * gain adjustment, allocation or format conversion.
 	 */
-	if (!eq_active && !r->use_dsd && !r->use_super_res &&
+	if (!r->peak && !eq_active && !r->use_dsd && !r->use_super_res &&
 	    r->format == SND_PCM_FORMAT_FLOAT_LE) {
 		AUDIO_play(&r->pcm, (char *)pcm, (int)frames);
 		AUDIO_wait(&r->pcm, AUDIO_WAIT_MS);
@@ -1499,9 +1692,8 @@ static void outr_feed_float(OutRouter *r,
 					float next = i + 1 < frames
 						? pcm[p + (size_t)r->channels]
 						: cur;
-					r->sr_scratch[p] = aplay_clampf(
-						cur + cur -
-						0.5f * (prev + next));
+					float y = cur + cur - 0.5f * (prev + next);
+					r->sr_scratch[p] = r->peak ? y : aplay_clampf(y);
 				}
 			}
 			memcpy(r->sr_prev,
@@ -1514,12 +1706,20 @@ static void outr_feed_float(OutRouter *r,
 		}
 	}
 
+	if (r->peak) {
+		outr_native(r, NULL, NULL, pcm, 32, r->channels, frames, 0);
+		return;
+	}
 	if (r->use_dsd) {
 		dsdaccum_feed_f32(&r->accum, &r->dsd,
 		                  pcm, frames);
 		return;
 	}
 
+	if (r->format < 0) {
+		outr_native(r, NULL, NULL, pcm, 32, r->channels, frames, 0);
+		return;
+	}
 	if (r->format == SND_PCM_FORMAT_FLOAT_LE) {
 		AUDIO_play(&r->pcm, (char *)pcm, (int)frames);
 	} else {
@@ -1591,6 +1791,7 @@ typedef struct {
 	float *delay_buffer;
 	int delay_buffer_size;
 	int delay_index;
+	int preserve_peaks;
 } CrosstalkCancel;
 
 static void init_crosstalk_cancellation(
@@ -1667,10 +1868,10 @@ static void apply_crosstalk_cancellation(
 			if (xtc->delay_index >= xtc->delay_buffer_size)
 				xtc->delay_index = 0;
 
-			data[idx] = aplay_clampf(
-				left - xtc->attenuation * delayed_right);
-			data[idx + 1] = aplay_clampf(
-				right - xtc->attenuation * delayed_left);
+			float l = left - xtc->attenuation * delayed_right;
+			float r = right - xtc->attenuation * delayed_left;
+			data[idx] = xtc->preserve_peaks ? l : aplay_clampf(l);
+			data[idx + 1] = xtc->preserve_peaks ? r : aplay_clampf(r);
 		}
 	} else {
 		int16_t *data = (int16_t *)buffer;
@@ -1868,10 +2069,55 @@ void play_test_mode(int format, int flag)
 // Format decoders
 // ============================================================
 
+#ifdef USE_CATS_EXTRA
+static int aplay_cats_play_path(char *name, int flag);
+/* WAV49 may have zero bits per sample, which dr_wav rejects. Walk
+ * chunk headers only, allowing metadata before the format chunk. */
+static int aplay_is_gsm_wav(const char *name)
+{
+	FILE *fp = fopen(name, "rb");
+	unsigned char h[12];
+	int gsm = 0;
+	if (!fp) return 0;
+	if (fread(h, 1, 12, fp) == 12 && !memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WAVE", 4)) {
+		while (fread(h, 1, 8, fp) == 8) {
+			uint32_t size = cats_gsm__r32(h + 4);
+			if (!memcmp(h, "fmt ", 4)) {
+				gsm = size >= 20 && fread(h, 1, 2, fp) == 2 && cats_gsm__r16(h) == 49;
+				break;
+			}
+			if (fseeko(fp, (off_t)size + (size & 1u), SEEK_CUR)) break;
+		}
+	}
+	fclose(fp);
+	return gsm;
+}
+#endif
 void play_wav(char *name, int format, int flag)
 {
 	drwav wav;
-	if (!drwav_init_file(&wav, name, NULL)) return;
+	if (!drwav_init_file(&wav, name, NULL)) {
+#ifdef USE_CATS_EXTRA
+		if (aplay_is_gsm_wav(name)) (void)aplay_cats_play_path(name, flag);
+#endif
+		return;
+	}
+#ifdef USE_CATS_EXTRA
+	if (wav.translatedFormatTag == 49) {
+		drwav_uninit(&wav);
+		(void)aplay_cats_play_path(name, flag);
+		return;
+	}
+#endif
+	int native = !format && wav.translatedFormatTag == DR_WAVE_FORMAT_PCM &&
+	             (wav.bitsPerSample == 16 || wav.bitsPerSample == 24 || wav.bitsPerSample == 32);
+	/* IEEE WAV previously fell through to drwav's 16-bit conversion.
+	 * Preserve double precision up to the final integer quantization. */
+	int ieee = !format && wav.translatedFormatTag == DR_WAVE_FORMAT_IEEE_FLOAT &&
+	           (wav.bitsPerSample == 32 || wav.bitsPerSample == 64) &&
+	           wav.fmt.blockAlign == wav.channels * (wav.bitsPerSample / 8);
+	if (ieee) { native = 1; format = -32; }
+	else if (native) format = -(int)wav.bitsPerSample;
 
 	OutRouter router;
 	if (outr_init(&router, dev, wav.sampleRate, wav.channels, format,
@@ -1885,7 +2131,7 @@ void play_wav(char *name, int format, int flag)
 	init_crosstalk_cancellation(&xtc, wav.sampleRate, wav.channels);
 
 	const int float_output = format == SND_PCM_FORMAT_FLOAT_LE;
-	size_t sample_bytes = float_output ? sizeof(float) : sizeof(int16_t);
+	size_t sample_bytes = ieee ? sizeof(double) : (native || float_output) ? sizeof(float) : sizeof(int16_t);
 	void *pcm_buf = malloc((size_t)FRAMES * wav.channels * sample_bytes);
 	if (!pcm_buf) {
 		outr_close(&router);
@@ -1928,20 +2174,40 @@ void play_wav(char *name, int format, int flag)
 	}
 
 	for (;;) {
-		size_t n = float_output
-			? drwav_read_pcm_frames_f32(&wav, FRAMES, (float *)pcm_buf)
-			: drwav_read_pcm_frames_s16(&wav, FRAMES, (int16_t *)pcm_buf);
-		if (n == 0) break;
-
-		/* Leave decoded samples untouched unless XTC was explicitly enabled. */
-		if (flag & USE_CROSSTALK)
-			apply_crosstalk_cancellation(
-				&xtc, pcm_buf, (int)n, wav.channels, format);
-
-		if (float_output)
-			outr_feed_float(&router, (const float *)pcm_buf, n);
-		else
-			outr_feed_s16(&router, (const int16_t *)pcm_buf, n);
+		int direct = native && !router.use_dsd && !router.use_super_res &&
+		             !(flag & USE_CROSSTALK);
+		size_t n = direct && ieee ? drwav_read_pcm_frames(&wav, FRAMES, pcm_buf)
+			: direct ? drwav_read_pcm_frames_s32(&wav, FRAMES, pcm_buf)
+			: (native || float_output) ? drwav_read_pcm_frames_f32(&wav, FRAMES, pcm_buf)
+			: drwav_read_pcm_frames_s16(&wav, FRAMES, pcm_buf);
+		if (!n) break;
+		if (native && router.pcm_open) ts.bits = snd_pcm_format_width(router.pcm.format);
+		int eq = outr_equalizer_active(&router);
+		int protect = (correction_mode() & CORR_PEAK) && (native || float_output) &&
+		              (ieee || wav.translatedFormatTag == DR_WAVE_FORMAT_IEEE_FLOAT ||
+		               eq || router.use_super_res || (flag & USE_CROSSTALK));
+		if (outr_peak_set(&router, protect)) break;
+		xtc.preserve_peaks = protect;
+		if (!router.use_dsd)
+			ts.codec = protect ? "WAV Peak" : float_output ? "WAV/F32" : "WAV";
+		if (direct && ieee) {
+			const double *d = wav.bitsPerSample == 64 ? pcm_buf : NULL;
+			const float *f = wav.bitsPerSample == 32 ? pcm_buf : NULL;
+			if (outr_native(&router, NULL, d, f, 32, wav.channels, n, eq)) break;
+		} else if (direct) {
+			int32_t *v = pcm_buf;
+			unsigned valid = wav.fmt.validBitsPerSample;
+			if (wav.fmt.formatTag != DR_WAVE_FORMAT_EXTENSIBLE || !valid || valid > wav.bitsPerSample)
+				valid = wav.bitsPerSample;
+			cats_pcm_align_valid(v, n * wav.channels, 32, wav.bitsPerSample, valid);
+			if (outr_native(&router, v, NULL, NULL, wav.bitsPerSample, wav.channels, n, eq)) break;
+		} else {
+			if (flag & USE_CROSSTALK)
+				apply_crosstalk_cancellation(&xtc, pcm_buf, (int)n, wav.channels,
+					native ? SND_PCM_FORMAT_FLOAT_LE : format);
+			if (float_output || native) outr_feed_float(&router, pcm_buf, n);
+			else outr_feed_s16(&router, pcm_buf, n);
+		}
 
 		int k = key(outr_audio(&router), &ts);
 		if (k == 'c') {
@@ -3511,11 +3777,17 @@ reload_check:
 
 			if (strstr(e, "flac")) {
 				play_flac(path, cur_format, cur_flag);
-			} else if (strstr(e, "mp3")) {
+			}
+#ifdef USE_CATS_MP3
+			else if (!strcmp(e, "mp1") || !strcmp(e, "mp2")) {
+				play_mp3(path, cur_format, cur_flag);
+			}
+#endif
+			else if (strstr(e, "mp3")) {
 				play_mp3(path, cur_format, cur_flag);
 			} else if (strstr(e, "mp4")) {
 				play_aac(path, cur_flag);
-			} else if (strstr(e, "m4a")) {
+			} else if (strstr(e, "m4a") || !strcmp(e, "m4b")) {
 				play_aac(path, cur_flag);
 			} else if (strstr(e, "ogg")) {
 				play_ogg(path, cur_flag);

@@ -655,6 +655,7 @@ static int gui_hold_playback(AUDIO *a, tui_state_t *ts, int hard_stop)
 int key(AUDIO *a, tui_state_t *ts)
 {
 	int c = gui_take_injected_key();
+	if (correction_key(c, ts)) return 0;
 	if (aplay_handle_device_keys(a, ts, c)) {
 		cmd = 0;
 		return 0;
@@ -768,6 +769,8 @@ void usage(FILE *fp, int argc, char **argv)
 	        "                   (toggle from the right-click menu)\n"
 	        "--skins <dir>      Same as -R\n"
 	        "-d <device name>   Specify ALSA device [default: first openable hw:N,M]\n"
+	        "-I / -H / -Y       Enable peak protection / high band / pseudo stereo (default off)\n"
+	        "Playback keys      I peak, H high band, Y mono stereo, O corrections off\n"
 	        "-f                 Force 32-bit float output (may convert source PCM)\n"
 	        "-r                 Recursively search directories\n"
 	        "-x                 Enable random playback\n"
@@ -1692,6 +1695,10 @@ static const char *WINAMP_HTML =
     "    <button id=\"mi-xtc-up\" class=\"ctx-item\" onclick=\"onMenuXtcUp()\"><span id=\"mi-xtc-up-lbl\" class=\"ctx-label\">XTC atten +</span><span class=\"ctx-kbd\">+</span></button>"
     "    <button id=\"mi-xtc-dn\" class=\"ctx-item\" onclick=\"onMenuXtcDown()\"><span id=\"mi-xtc-dn-lbl\" class=\"ctx-label\">XTC atten -</span><span class=\"ctx-kbd\">-</span></button>"
     "    <button id=\"mi-dsd\" class=\"ctx-item\" onclick=\"onMenuDsd()\"><span id=\"mi-dsd-lbl\" class=\"ctx-label\">DSD (DoP)</span><span class=\"ctx-kbd\">E</span></button>"
+    "    <button id=\"mi-corr-i\" class=\"ctx-item\" onclick=\"onMenuCorrPeak()\"><span id=\"mi-corr-i-lbl\" class=\"ctx-label\">True peak (8x)</span><span class=\"ctx-kbd\">I</span></button>"
+    "    <button id=\"mi-corr-h\" class=\"ctx-item\" onclick=\"onMenuCorrBand()\"><span id=\"mi-corr-h-lbl\" class=\"ctx-label\">High band</span><span class=\"ctx-kbd\">H</span></button>"
+    "    <button id=\"mi-corr-y\" class=\"ctx-item\" onclick=\"onMenuCorrMono()\"><span id=\"mi-corr-y-lbl\" class=\"ctx-label\">Mono to stereo</span><span class=\"ctx-kbd\">Y</span></button>"
+    "    <button id=\"mi-corr-o\" class=\"ctx-item\" onclick=\"onMenuCorrOff()\"><span id=\"mi-corr-o-lbl\" class=\"ctx-label\">Corrections off</span><span class=\"ctx-kbd\">O</span></button>"
     "    <button id=\"mi-sr\" class=\"ctx-item\" onclick=\"onMenuSr()\"><span id=\"mi-sr-lbl\" class=\"ctx-label\">Super resolution</span><span class=\"ctx-kbd\">S</span></button>"
     "    <button id=\"mi-loop\" class=\"ctx-item\" onclick=\"onMenuLoop()\"><span id=\"mi-loop-lbl\" class=\"ctx-label\">Repeat playlist</span><span class=\"ctx-kbd\">L</span></button>"
     "    <button id=\"mi-fmt\" class=\"ctx-item ctx-has-sub\" onclick=\"onMenuFmt()\"><span id=\"mi-fmt-lbl\" class=\"ctx-label\">Format filter</span><span class=\"ctx-kbd\">F</span><span class=\"ctx-sub\">\xe2\x96\xb8</span></button>"
@@ -1717,6 +1724,20 @@ static const char *WINAMP_HTML =
     "    <button id=\"fm6\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm6-lbl\" class=\"ctx-label\"></span></button>"
     "    <button id=\"fm7\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm7-lbl\" class=\"ctx-label\"></span></button>"
     "    <button id=\"fm8\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm8-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm9\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm9-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm10\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm10-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm11\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm11-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm12\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm12-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm13\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm13-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm14\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm14-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm15\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm15-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm16\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm16-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm17\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm17-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm18\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm18-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm19\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm19-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm20\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm20-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm21\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm21-lbl\" class=\"ctx-label\"></span></button>"
+    "    <button id=\"fm22\" class=\"ctx-item\" onclick=\"onFmtItem()\"><span id=\"fm22-lbl\" class=\"ctx-label\"></span></button>"
     "  </div>"
     "  <div id=\"surface-fonts\" class=\"ctx-menu ctx-submenu ctx-submenu-fonts\">"
     "    <div class=\"ctx-heading\">Font</div>"
@@ -1855,7 +1876,7 @@ static const char *WINAMP_CSS =
     ".skin-scroll-track{position:absolute;left:257px;top:23px;width:8px;height:168px;cursor:ns-resize}.skin-scroll-thumb{position:absolute;left:0;top:0;width:8px;min-height:12px;background:var(--skin-main-data);opacity:.72;cursor:ns-resize}"
     ".skin-device,.skin-note{position:absolute;top:217px;height:10px;font-family:var(--skin-font);font-size:6px;font-weight:700;line-height:9px;color:var(--playlist-normal);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
     ".skin-device{left:14px;width:100px;cursor:pointer}.skin-note{left:120px;width:141px;text-align:right;}"
-    ".ctx-menu{position:absolute;left:0;top:250px;width:292px;height:450px;padding:4px 0;box-sizing:border-box;background:#1a1612;border:1px solid #5c3a22;box-shadow:2px 2px 0 rgba(0,0,0,.45);z-index:50;}"
+    ".ctx-menu{position:absolute;left:0;top:250px;width:292px;height:510px;padding:4px 0;box-sizing:border-box;background:#1a1612;border:1px solid #5c3a22;box-shadow:2px 2px 0 rgba(0,0,0,.45);z-index:50;}"
     /* Compact native popup: flex rows with kbd chips on the trailing edge. */
     ".ctx-item{display:flex;flex-direction:row;box-sizing:border-box;align-items:center;justify-content:flex-start;gap:8px;width:100%;height:15px;padding:0 10px;border:0;background:transparent;color:#E4D6C5;font:11px/15px 'DejaVu Sans',sans-serif;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;}"
     ".ctx-item:hover{background:#5C3A22;color:#FFE6B8;}"
@@ -1870,7 +1891,7 @@ static const char *WINAMP_CSS =
     ".ctx-danger .ctx-kbd{color:#e8a0a0;border-color:#6a3a3a;}"
     ".ctx-sep{height:1px;margin:2px 10px;background:#5c3a22;opacity:.85;}"
     ".ctx-submenu{z-index:55;}"
-    ".ctx-submenu-formats{left:302px;top:550px;width:220px;height:164px;}"
+    ".ctx-submenu-formats{left:302px;top:550px;width:220px;height:374px;}"
     ".ctx-submenu-fonts{left:302px;top:619px;width:220px;height:86px;}"
     ".ctx-submenu-skins{left:532px;top:550px;width:300px;height:390px;}"
     ".ctx-submenu-cards{left:302px;top:250px;width:240px;height:280px;}"
@@ -1958,6 +1979,10 @@ static void onXtc(LunaElement *e)        { (void)e; gui_inject_key('c'); }
 static void onXtcUp(LunaElement *e)      { (void)e; gui_inject_key('+'); }
 static void onXtcDown(LunaElement *e)    { (void)e; gui_inject_key('-'); }
 static void onDsd(LunaElement *e)        { (void)e; gui_inject_key('e'); }
+static void onCorrPeak(LunaElement *e)         { (void)e; gui_inject_key('i'); }
+static void onCorrBand(LunaElement *e)         { (void)e; gui_inject_key('h'); }
+static void onCorrMono(LunaElement *e)         { (void)e; gui_inject_key('y'); }
+static void onCorrOff(LunaElement *e)         { (void)e; gui_inject_key('o'); }
 static void onSr(LunaElement *e)         { (void)e; gui_inject_key('s'); }
 static void onFmt(LunaElement *e)        { (void)e; gui_inject_key('f'); }
 static void onLoop(LunaElement *e)       { (void)e; gui_inject_key('l'); }
@@ -2015,7 +2040,7 @@ enum {
 #define AUI_SKIN_ITEM_Y  315
 #define AUI_FONT_ITEM_Y  369
 #define AUI_MENU_W 292
-#define AUI_MENU_H 450
+#define AUI_MENU_H 510
 #define AUI_TEXT_SCALE_COUNT 4
 #define AUI_FONT_COUNT 4
 typedef struct {
@@ -2103,8 +2128,9 @@ static int g_dev_pcm_count = 0;
 static int g_dev_menu_card = -1;
 static int g_el_dc[AUI_MAX_DEV_CARDS];
 static int g_el_dp[AUI_MAX_DEV_PCMS];
-static int g_el_fm[9];
-static int g_el_fm_label[9];
+enum { AUI_FORMAT_COUNT = sizeof fmt_cycle / sizeof fmt_cycle[0] };
+static int g_el_fm[AUI_FORMAT_COUNT];
+static int g_el_fm_label[AUI_FORMAT_COUNT];
 static int g_el_ft[AUI_FONT_COUNT];
 static int g_el_ft_label[AUI_FONT_COUNT];
 static int g_el_sk[AUI_MAX_SKIN_MENU];
@@ -2350,6 +2376,10 @@ static void onMenuXtcDown(LunaElement *e)
 	aui_refresh_context_menu_labels();
 }
 static void onMenuDsd(LunaElement *e)       { aui_menu_run(onDsd, e); }
+static void onMenuCorrPeak(LunaElement *e)        { aui_menu_run(onCorrPeak, e); }
+static void onMenuCorrBand(LunaElement *e)        { aui_menu_run(onCorrBand, e); }
+static void onMenuCorrMono(LunaElement *e)        { aui_menu_run(onCorrMono, e); }
+static void onMenuCorrOff(LunaElement *e)        { aui_menu_run(onCorrOff, e); }
 static void onMenuSr(LunaElement *e)        { aui_menu_run(onSr, e); }
 static void onMenuLoop(LunaElement *e)      { aui_menu_run(onLoop, e); }
 static void onMenuFmt(LunaElement *e)
@@ -2527,14 +2557,16 @@ static void aui_position_flyout(int kind, int anchor_kind, int y_offset)
 
 static void aui_refresh_format_menu(void)
 {
-	static const char *const labels[9] = {
-		"All supported files", "FLAC", "MP3", "M4A / AAC",
-		"OGG", "WAV", "WMA", "DSF", "DFF"
+	static const char *const labels[] = {
+		"All supported files", "FLAC", "MP3", "MP2", "MP1", "M4A / AAC",
+		"OGG", "WAV", "WMA", "DSF", "DFF", "Opus", "ALAC", "WavPack",
+		"TTA", "AC-3", "DTS-HD XLL", "CAF", "Speex", "GSM", "QOA", "APE", "CUE"
 	};
+	_Static_assert(sizeof labels / sizeof labels[0] == AUI_FORMAT_COUNT, "Format menu and filter list differ");
 	int current = fmt_filter_idx;
 	if (current < 0 || current >= fmt_cycle_n) current = 0;
 
-	for (int i = 0; i < 9; ++i) {
+	for (int i = 0; i < AUI_FORMAT_COUNT; ++i) {
 		if (g_el_fm[i] < 0) continue;
 		char shown[64];
 		snprintf(shown, sizeof(shown), "%s%s",
@@ -3028,7 +3060,7 @@ static void onAddFolder(LunaElement *e)
 		for (int i = 0; i < part_n && g_playlist_name_count < 1024; i++) {
 			if (!part[i].d_name[0]) continue;
 			const char *ext = findExt(part[i].d_name);
-			if (!strstr(ext, "flac") && !strstr(ext, "mp3") && !strstr(ext, "m4a") &&
+			if (!strstr(ext, "flac") && !strstr(ext, "mp3") && strcmp(ext, "mp2") && strcmp(ext, "mp1") && !strstr(ext, "m4a") && strcmp(ext, "m4b") &&
 			    !strstr(ext, "mp4") && !strstr(ext, "ogg") && !strstr(ext, "wav") &&
 			    !strstr(ext, "wma") && !strstr(ext, "dsf") && !strstr(ext, "dff") &&
 			    !strstr(ext, "opus") && !strstr(ext, "wv") && !strstr(ext, "tta") && !strstr(ext, "ac3") &&
@@ -3113,6 +3145,7 @@ static int g_el_mi_volup = -1, g_el_mi_voldn = -1;
 static void aui_refresh_context_menu_labels(void)
 {
 	pthread_mutex_lock(&g_gui_lock);
+	int mode = correction_mode();
 	int xtc = g_gui.xtc_on, dsd = g_gui.dsd_on, sr = g_gui.sr_on, loop = g_gui.loop_mode;
 	float vol = g_gui.volume, atten = g_gui.xtc_atten;
 	pthread_mutex_unlock(&g_gui_lock);
@@ -3140,6 +3173,10 @@ static void aui_refresh_context_menu_labels(void)
 	}
 
 	aui_set_menu_check(g_el_mi_dsd, dsd, "DSD (DoP)");
+	aui_set_menu_check(luna_get_element_by_id("mi-corr-i-lbl"), mode & CORR_PEAK, "True peak (8x)");
+	aui_set_menu_check(luna_get_element_by_id("mi-corr-h-lbl"), mode & CORR_BAND, "High band");
+	aui_set_menu_check(luna_get_element_by_id("mi-corr-y-lbl"), mode & CORR_MONO, "Mono to stereo");
+	aui_set_menu_check(luna_get_element_by_id("mi-corr-o-lbl"), !mode, "Corrections off");
 	aui_set_menu_check(g_el_mi_sr, sr, "Super resolution");
 	aui_set_menu_check(g_el_mi_loop, loop, "Repeat playlist");
 	aui_set_menu_check(g_el_mi_skin_rand,
@@ -3455,7 +3492,7 @@ static void gui_cache_elements(void)
 	 * These IDs must be available before the first menu refresh; previously
 	 * they were cached only after opening the ALSA-device submenu, leaving
 	 * Format filter and Next skin labels blank. */
-	for (int i = 0; i < 9; ++i) {
+	for (int i = 0; i < AUI_FORMAT_COUNT; ++i) {
 		char id[16];
 		snprintf(id, sizeof(id), "fm%d", i);
 		g_el_fm[i] = luna_get_element_by_id(id);
@@ -4224,6 +4261,10 @@ static void aui_key_cb(GLFWwindow *w, int key, int sc, int act, int mods)
 	case GLFW_KEY_MINUS:
 	case GLFW_KEY_KP_SUBTRACT: gui_inject_key('-'); break;
 	case GLFW_KEY_E:     gui_inject_key('e'); break;
+	case GLFW_KEY_I:     gui_inject_key('i'); break;
+	case GLFW_KEY_H:     gui_inject_key('h'); break;
+	case GLFW_KEY_Y:     gui_inject_key('y'); break;
+	case GLFW_KEY_O:     gui_inject_key('o'); break;
 	case GLFW_KEY_S:     gui_inject_key('s'); break;
 	case GLFW_KEY_F:     gui_inject_key('f'); break;
 	case GLFW_KEY_L:     gui_inject_key('l'); break;
@@ -4349,7 +4390,7 @@ static void gui_run(void)
 	g_surfaces[AUI_EQUALIZER] = (AuiSurface){ .kind=AUI_EQUALIZER, .width=275, .height=116, .origin_x=300, .origin_y=0, .visible=1, .dirty=1 };
 	g_surfaces[AUI_PLAYLIST] = (AuiSurface){ .kind=AUI_PLAYLIST, .width=275, .height=232, .origin_x=600, .origin_y=0, .visible=1, .dirty=1 };
 	g_surfaces[AUI_MENU] = (AuiSurface){ .kind=AUI_MENU, .width=AUI_MENU_W, .height=AUI_MENU_H, .origin_x=0, .origin_y=250, .visible=0, .dirty=1 };
-	g_surfaces[AUI_FORMATS] = (AuiSurface){ .kind=AUI_FORMATS, .width=220, .height=164, .origin_x=302, .origin_y=550, .visible=0, .dirty=1 };
+	g_surfaces[AUI_FORMATS] = (AuiSurface){ .kind=AUI_FORMATS, .width=220, .height=374, .origin_x=302, .origin_y=550, .visible=0, .dirty=1 };
 	g_surfaces[AUI_FONTS] = (AuiSurface){ .kind=AUI_FONTS, .width=220, .height=86, .origin_x=302, .origin_y=619, .visible=0, .dirty=1 };
 	g_surfaces[AUI_SKINS] = (AuiSurface){ .kind=AUI_SKINS, .width=300, .height=AUI_SKIN_MENU_MAX_H, .origin_x=532, .origin_y=550, .visible=0, .dirty=1 };
 	g_surfaces[AUI_DEV_CARDS] = (AuiSurface){ .kind=AUI_DEV_CARDS, .width=240, .height=280, .origin_x=302, .origin_y=250, .visible=0, .dirty=1 };
@@ -4476,6 +4517,10 @@ static void gui_run(void)
 	luna_register_js_handler("onMenuXtcUp", onMenuXtcUp);
 	luna_register_js_handler("onMenuXtcDown", onMenuXtcDown);
 	luna_register_js_handler("onMenuDsd", onMenuDsd);
+	luna_register_js_handler("onMenuCorrPeak", onMenuCorrPeak);
+	luna_register_js_handler("onMenuCorrBand", onMenuCorrBand);
+	luna_register_js_handler("onMenuCorrMono", onMenuCorrMono);
+	luna_register_js_handler("onMenuCorrOff", onMenuCorrOff);
 	luna_register_js_handler("onMenuSr", onMenuSr);
 	luna_register_js_handler("onMenuLoop", onMenuLoop);
 	luna_register_js_handler("onMenuFmt", onMenuFmt);
@@ -4742,13 +4787,19 @@ int main(int argc, char *argv[])
 
 	gui_bridge_init();
 	parg_init(&ps);
-	while ((c = parg_getopt(&ps, argc, argv, "hS:R:d:frxs:t:pclvDT:V:eo:")) != -1) {
+	while ((c = parg_getopt(&ps, argc, argv, "hS:R:d:frxs:t:pclvDT:V:eo:PBLHIY")) != -1) {
 		switch (c) {
 		case 1:  dir = (char*)ps.optarg; break;
 		case 'S': g_skin_arg = ps.optarg; break;
 		case 'R': g_skins_folder_arg = ps.optarg; break;
 		case 'd': aplay_copy_dev(ps.optarg); device_specified = 1; break;
 		case 'f': flag |= USE_FLOAT32; break;
+		case 'H': correction |= CORR_BAND; break;
+		case 'I': correction |= CORR_PEAK; break;
+		case 'Y': correction |= CORR_MONO; break;
+		case 'B': correction &= ~CORR_BAND; break;
+		case 'L': correction &= ~CORR_PEAK; break;
+		case 'P': correction &= ~CORR_MONO; break;
 		case 'r': flag |= LS_RECURSIVE; break;
 		case 'x': flag |= LS_RANDOM; break;
 		case 's':

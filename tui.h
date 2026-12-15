@@ -605,8 +605,7 @@ static void tui_render(tui_state_t *s)
 	tui_line(line, inner);
 
 	/* line 6: keybind footer */
-	tui_line(" " C_FOOTER "[Tab]Pause [\xe2\x86\x90\xe2\x86\x92]Seek" "\xc2\xb1" "10s [\xe2\x86\x91\xe2\x86\x93]Vol"
-	         " [C]rosstalk [F]ormat [B]ack [Q/Esc]Quit" C_RESET, inner);
+	tui_line(" " C_FOOTER "[i]Peak [h]High band [y]Stereo [o]Off  [Tab]Pause [C]XTC [Q]Quit" C_RESET, inner);
 
 	tui_hline("\xe2\x94\x94", "\xe2\x94\x80", "\xe2\x94\x98", inner); /* └──┘ */
 
